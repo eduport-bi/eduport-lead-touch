@@ -114,6 +114,18 @@ export function warmUrls(): string[] {
     `/api/overview?${base('touch')}&part=top&yet_days=5`, `/api/overview?${base('touch')}&part=rest`,
     `/api/converted?${base('touch')}&pm=all&part=main`, `/api/converted?${base('touch')}&pm=all&part=slow`,
   ];
+  // Lead Call Analytics (2026-11-30): a cold Call-basis view takes ~30 s, so its default view (the default effort rule and the Sales team's
+  // "a connect of 30 s+"), the Compare card's default pair (last month, this month) and the activity check are computed before anyone asks
+  const callsQ = (b: string, eff: string) => `/api/calls?${b}&cbasis=call&called=all&ctype=all&conv_on=connected&recent_days=7&${eff}&dim_by=touch_point&cmp_by=touch_point`;
+  const todayIst = ymd(nowIst);
+  const monthStart = `${todayIst.slice(0, 7)}-01`;
+  const lastStart = ymd(new Date(Date.UTC(Number(todayIst.slice(0, 4)), Number(todayIst.slice(5, 7)) - 2, 1)));
+  const lastEnd = ymd(new Date(Date.UTC(Number(todayIst.slice(0, 4)), Number(todayIst.slice(5, 7)) - 1, 0)));
+  for (const eff of ['eff_calls=3&eff_conn=0', 'eff_calls=off&eff_conn=30']) {
+    urls.push(callsQ(base('created'), eff),
+      callsQ(`from=${lastStart}&to=${lastEnd}&basis=created&compare=none&preset=custom`, eff), callsQ(`from=${monthStart}&to=${todayIst}&basis=created&compare=none&preset=custom`, eff));
+  }
+  urls.push(`/api/calls/activity?${base('created')}&act_by=action`);
   // the other short presets (2026-11-28): an uncached view costs 5-12 s on the Micro database, and answers stay cached until the next
   // sync, so the first visitor of the day no longer pays for Yesterday / Last 7 / Last 90 days / This month / Last month. Last 30 days
   // (above) first. This financial year is left out: one view costs tens of seconds.

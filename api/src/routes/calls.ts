@@ -160,8 +160,8 @@ async function runCalls(sql: Sql, f: Filters, periods: Periods, q: Record<string
                 ELSE 'No call in the ' || ${recentDays}::text || ' days before paying' END`,
     };
     const MISSED_T = sql`('MISSED', 'REJECTED', 'BLOCKED')`;
-    const callBack = sql`LEFT JOIN LATERAL (SELECT min(c3.started_at) AS next FROM callyzer.calls c3 WHERE c3.number_last10 = m.phone_key AND c3.started_at > m.started_at
-                                        AND c3.call_type = 'OUTGOING' AND c3.employee_code IN (SELECT e.employee_code FROM callyzer.employees e WHERE e.department = 'Sales')) cb ON true`;
+    // the next outgoing Sales call after a missed one, precomputed nightly (analytics.mv_call_next_out, sql/065)
+    const callBack = sql`LEFT JOIN (SELECT n.call_id, n.next_out AS next FROM analytics.mv_call_next_out n) cb ON cb.call_id = m.call_id`;
     const missedKey = sql`CASE WHEN cb.next IS NULL THEN 'Never called back' WHEN cb.next - m.started_at < interval '1 hour' THEN 'Called back within 1 h'
                        WHEN cb.next - m.started_at < interval '24 hours' THEN 'Called back in 1–24 h' ELSE 'Called back after a day' END`;
     const resultKey = sql`CASE WHEN pc.call_type = 'OUTGOING' AND pc.is_connected THEN 'Outgoing · connected' WHEN pc.call_type = 'OUTGOING' THEN 'Outgoing · not connected'
@@ -223,7 +223,7 @@ async function runCalls(sql: Sql, f: Filters, periods: Periods, q: Record<string
     const mainQ = sql<Record<string, unknown>[]>`
       WITH l AS MATERIALIZED (${leadSet}),
       c AS MATERIALIZED (
-        SELECT l.lead_id, l.phone_key, l.came_in, c.started_at, c.duration_sec, c.call_type, c.is_connected, c.employee_code,
+        SELECT l.lead_id, l.phone_key, l.came_in, c.call_id, c.started_at, c.duration_sec, c.call_type, c.is_connected, c.employee_code,
                row_number() OVER (PARTITION BY l.lead_id ORDER BY c.started_at, c.call_id) AS n
         FROM l JOIN callyzer.calls c ON c.number_last10 = l.phone_key AND ${callCond}
         WHERE l.phone_key IS NOT NULL),
@@ -284,9 +284,8 @@ async function runCalls(sql: Sql, f: Filters, periods: Periods, q: Record<string
       ftc AS MATERIALIZED (
         SELECT t.lead_id, t.touch_point, t.medium, t.campaign, t.touch_at, t.touch_id,
                (t.touch_point = 'Eduport App' AND ${appQuickTouch(sql)}) AS quick,
-               (t.touch_point = 'Eduport App' AND EXISTS (SELECT 1 FROM callyzer.calls c5 WHERE c5.number_last10 = p.phone_key
-                  AND c5.started_at >= t.touch_at - interval '5 days' AND c5.started_at < t.touch_at
-                  AND c5.employee_code IN (SELECT e.employee_code FROM callyzer.employees e WHERE e.department = 'Sales'))) AS called_before
+               -- precomputed nightly (analytics.mv_app_touch_called, sql/065): the same test, once per touch instead of per view
+               (t.touch_point = 'Eduport App' AND p.phone_key IS NOT NULL AND EXISTS (SELECT 1 FROM analytics.mv_app_touch_called a WHERE a.touch_id = t.touch_id)) AS called_before
         FROM analytics.mv_touch_flat t JOIN p ON p.lead_id = t.lead_id
         WHERE (NOT p.converted OR t.touch_at < ((p.first_pay + 1)::timestamp AT TIME ZONE 'Asia/Kolkata'))
           ${touch && !callBasis ? sql`AND t.touch_date BETWEEN ${p.from} AND ${p.to}` : sql``}),
