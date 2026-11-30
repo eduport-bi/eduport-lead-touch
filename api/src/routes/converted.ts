@@ -212,8 +212,16 @@ converted.get('/converted', (c) =>
              count(DISTINCT user_id) FILTER (WHERE mismatch)::int, count(DISTINCT user_id) FILTER (WHERE lead_class NOT IN ('Unknown', 'No Salesforce Lead'))::int,
              count(DISTINCT user_id) FILTER (WHERE lead_class = 'Unknown')::int, count(DISTINCT user_id) FILTER (WHERE no_stream AND NOT mismatch)::int
       FROM x`;
+    // part=main | slow (2026-11-30): Turnaround (~10 s on a cold view: a per-payer lookup of the lead's creation day and last touch) and the
+    // first-touch views (shown only when a card's switch is on First touch) come in a second request, so the other cards do not wait for
+    // them. No part = everything (exports, older pages).
+    const part = q.part === 'main' || q.part === 'slow' ? q.part : null;
+    const CNAMES = ['kpis', 'payments', 'stage', 'touch_point', 'source', 'medium', 'campaign', 'staff', 'course', 'grade', 'daily', 'grades', 'tat', 'first_touch', 'app_prev', 'class_mix'];
+    const SLOW_PARTS = new Set(['tat', 'first_touch']);
+    const wantPart = (n: string) => !part || (part === 'slow') === SLOW_PARTS.has(n);
+    const only = <T extends readonly unknown[]>(qs: T): T => qs.map((x, i) => (wantPart(CNAMES[i]!) ? x : Promise.resolve([]))) as unknown as T;
     const [[k], [pk], byStage, byPoint, bySource, byMedium, byCampaign, byStaff, byCourse, byGrade, daily, grades, tatRows, firstRows, appPrevRows, mixAllRows] = await timedAll(
-      ['kpis', 'payments', 'stage', 'touch_point', 'source', 'medium', 'campaign', 'staff', 'course', 'grade', 'daily', 'grades', 'tat', 'first_touch', 'app_prev', 'class_mix'], [
+      CNAMES, only([
       sql<{ users: number; new_users: number; no_touch: number; no_lead: number; revenue: number; touches: number }[]>`
         SELECT count(*)::int AS users, count(*) FILTER (WHERE ${pm === 'm0' ? sql`m.first_payment_date_m0` : sql`m.first_payment_date`} BETWEEN ${p.from} AND ${p.to})::int AS new_users,
                count(*) FILTER (WHERE m.last_touch_id IS NULL)::int AS no_touch, count(*) FILTER (WHERE m.no_lead)::int AS no_lead,
@@ -261,7 +269,7 @@ converted.get('/converted', (c) =>
         UNION ALL
         SELECT kind, '_all', count(*)::int, avg(days)::float8, percentile_cont(0.5) WITHIN GROUP (ORDER BY days)::float8 FROM d GROUP BY 1`,
       firstP, appPrevP, mixAll,
-    ]);
+    ] as const));
     const classMix = mixAllRows.filter((r) => r.kind === 'mix').map(({ lead_class, bought_class, users }) => ({ lead_class, bought_class, users }));
     const { mismatch_users, with_class_users, no_class_users, no_stream_users } = mixAllRows.find((r) => r.kind === 'kpi') ?? { mismatch_users: 0, with_class_users: 0, no_class_users: 0, no_stream_users: 0 };
     const classKpi = { mismatch_users, with_class_users, no_class_users, no_stream_users };
@@ -271,6 +279,12 @@ converted.get('/converted', (c) =>
       const rows = firstRows.filter((r) => r.dim === dim).sort((a, b) => b.users - a.users);
       const tot = rows.reduce((s, r) => s + r.users, 0);
       return rows.map(({ dim: _d, ...r }) => ({ ...r, share_pct: pct(r.users, tot) }));
+    };
+    if (part === 'slow') return {
+      period: p, pm, part,
+      by_first_touch_point: byFirst('first_touch_point'), by_first_source: byFirst('first_touch_source'), by_first_medium: byFirst('first_touch_medium'),
+      by_first_campaign: byFirst('first_touch_campaign'), by_first_staff: byFirst('first_touch_staff'),
+      tat: { created: shapeTat(tatRows, 'created'), touch: shapeTat(tatRows, 'touch') },
     };
     return {
       period: p, pm,

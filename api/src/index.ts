@@ -15,6 +15,7 @@ import { newLeads } from './routes/new_leads';
 import { touchAttribution } from './routes/touch_attribution';
 import { converted } from './routes/converted';
 import { analysis } from './routes/analysis';
+import { calls } from './routes/calls';
 import { authRoutes } from './routes/auth_routes';
 import { exportRoutes, requireExportPassword } from './routes/export_auth';
 
@@ -45,7 +46,7 @@ api.use('*', async (c, next) => {
 });
 // every streamed CSV asks for the shared export password (routes/export_auth.ts)
 for (const csv of ['/leads/export.csv', '/converted/users.csv', '/overview/new_leads.csv', '/overview/leads.csv']) api.use(csv, requireExportPassword);
-for (const r of [authRoutes, exportRoutes, meta, filters, leads, syncRoute, overview, overviewLeads, newLeads, touchAttribution, converted, analysis]) api.route('/', r);
+for (const r of [authRoutes, exportRoutes, meta, filters, leads, syncRoute, overview, overviewLeads, newLeads, touchAttribution, converted, analysis, calls]) api.route('/', r);
 
 // Admin-only manual refresh (the Cron Trigger calls the same function)
 api.post('/admin/refresh', async (c) => {
@@ -108,10 +109,10 @@ export function warmUrls(): string[] {
   const urls = [
     // Overview is asked for in two halves (part=top / part=rest, 2026-11-26); the top half takes yet_days, the rest half no day count
     `/api/overview?${base('created')}&part=top&yet_days=5`, `/api/overview?${base('created')}&part=rest`,
-    `/api/converted?${base('created')}&pm=all`,
+    `/api/converted?${base('created')}&pm=all&part=main`, `/api/converted?${base('created')}&pm=all&part=slow`,
     ...['class_group', 'touch_point', 'source', 'campaign', 'medium'].map((dim) => `/api/filters?${base('created')}&dim=${dim}&limit=5000`),
     `/api/overview?${base('touch')}&part=top&yet_days=5`, `/api/overview?${base('touch')}&part=rest`,
-    `/api/converted?${base('touch')}&pm=all`,
+    `/api/converted?${base('touch')}&pm=all&part=main`, `/api/converted?${base('touch')}&pm=all&part=slow`,
   ];
   // the other short presets (2026-11-28): an uncached view costs 5-12 s on the Micro database, and answers stay cached until the next
   // sync, so the first visitor of the day no longer pays for Yesterday / Last 7 / Last 90 days / This month / Last month. Last 30 days
@@ -121,7 +122,7 @@ export function warmUrls(): string[] {
     const [pf, pt] = presetRange(preset, today);
     for (const basis of ['created', 'touch'] as const) {
       const b = `from=${pf}&to=${pt}&basis=${basis}&compare=none`;
-      urls.push(`/api/overview?${b}&part=top&yet_days=5`, `/api/overview?${b}&part=rest`, `/api/converted?${b}&pm=all`);
+      urls.push(`/api/overview?${b}&part=top&yet_days=5`, `/api/overview?${b}&part=rest`, `/api/converted?${b}&pm=all&part=main`, `/api/converted?${b}&pm=all&part=slow`);
     }
   }
   return urls;
@@ -146,7 +147,7 @@ export async function warmTargets(env: Env, ctx: FetchCtx): Promise<{ url: strin
       if (!p) continue;
       const role: WarmRole = r.role === 'bde' ? 'bde' : 'analyst';
       const q = (extra: Record<string, string>) => new URLSearchParams({ ...p, ...extra }).toString();
-      out.push({ url: `/api/overview?${q({ part: 'top', yet_days: '5' })}`, role }, { url: `/api/overview?${q({ part: 'rest' })}`, role }, { url: `/api/converted?${q({ pm: 'all' })}`, role });
+      out.push({ url: `/api/overview?${q({ part: 'top', yet_days: '5' })}`, role }, { url: `/api/overview?${q({ part: 'rest' })}`, role }, { url: `/api/converted?${q({ pm: 'all', part: 'main' })}`, role }, { url: `/api/converted?${q({ pm: 'all', part: 'slow' })}`, role });
     }
   } catch (e) {
     console.error('warm: saved filter sets not read', e instanceof Error ? e.message : e);

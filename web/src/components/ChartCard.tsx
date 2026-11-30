@@ -80,9 +80,9 @@ export function ChartCard<Row extends object>(p: ChartCardProps<Row>) {
     <section className={`card flex flex-col ${p.tone ?? ''} ${p.className ?? ''}`}>
       <header className="mb-3 flex flex-wrap items-start justify-between gap-2">
         <div className="min-w-0">
-          <div className="flex items-center gap-1.5">
+          <div className="flex flex-wrap items-center gap-x-1.5 gap-y-1">
             {p.tone && <span className="h-3 w-1.5 shrink-0 rounded-full bg-tone-solid" />}
-            <h3 className="truncate text-[13px] font-semibold text-ink">{titleCase(p.title)}</h3>
+            <h3 className="min-w-0 break-words text-[13px] font-semibold leading-snug text-ink">{titleCase(p.title)}</h3>
             {p.titleAddon && <span className="ml-1 shrink-0">{p.titleAddon}</span>}
             {p.help && (
               <Popover width="w-96" trigger={<button className="rounded p-0.5 text-ink-3 hover:text-ink" title="How is this computed?"><Icon.Help /></button>}>

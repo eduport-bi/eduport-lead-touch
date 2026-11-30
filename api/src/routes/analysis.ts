@@ -31,7 +31,7 @@ analysis.post('/analysis/phones', async (c) => {
       WITH p AS (SELECT DISTINCT x AS phone_key FROM unnest(string_to_array(${phones.join(",")}, ',')) AS x),
       leads AS (
         SELECT p.phone_key, l.id AS lead_id, l.name AS lead_name, l.first_name__c AS first_name, l.last_name__c AS last_name, l.mobile_number__c AS mobile, l.email__c AS email,
-               l.createddate AS created_at, l.lead_stage__c AS lead_stage, l.class__c AS class_raw, analytics.class_group(l.class__c) AS class_group,
+               l.createddate AS created_at, l.lead_stage__c AS lead_stage, l.class__c AS class_raw, analytics.lead_class_group(l.id, l.class__c) AS class_group,
                l.lead_source__c AS lead_source, l.lead_type__c AS lead_type, l.district__c AS district, l.city__c AS city, l.lm_reason__c AS lm_reason,
                l.best_ic_status__c AS best_ic_status, COALESCE(l.is_converted__c, false) AS sf_is_converted, l.touch_count__c AS sf_touch_count,
                COALESCE(l.is_duplicate__c, false) AS is_duplicate, COALESCE(u.name, l.ownerid::text) AS owner_name

@@ -62,3 +62,14 @@ body {
 .skeleton { @apply animate-pulse rounded-lg bg-ink/[0.06]; }
 ::-webkit-scrollbar { width: 8px; height: 8px; }
 ::-webkit-scrollbar-thumb { background: rgb(var(--ink) / 0.15); border-radius: 8px; }
+
+/* Compare (2026-11-30): First period blue, Second orange, everywhere in the card */
+.cmp-a { background: rgb(240 247 255); }
+.cmp-b { background: rgb(255 245 240); }
+.cmp-chip-a, .cmp-chip-b { display: inline-block; border-radius: 9999px; padding: 1px 8px; font-size: 11px; font-weight: 600; text-transform: none; letter-spacing: 0; }
+.cmp-chip-a { background: rgb(219 234 254); color: rgb(30 64 175); }
+.cmp-chip-b { background: rgb(254 215 200); color: rgb(194 65 12); }
+.dark .cmp-a { background: rgb(30 41 66); }
+.dark .cmp-b { background: rgb(58 36 30); }
+.dark .cmp-chip-a { background: rgb(30 58 110); color: rgb(191 219 254); }
+.dark .cmp-chip-b { background: rgb(110 45 20); color: rgb(254 215 200); }

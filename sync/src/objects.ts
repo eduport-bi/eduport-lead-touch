@@ -47,7 +47,7 @@ const TASK_FIELDS = [
 ];
 
 export const OBJECTS: ObjectSpec[] = [
-  { object: 'User', table: 'user', fields: ['Id', 'Name', 'Email', 'IsActive', 'SystemModstamp', 'UserRole.Name', 'Profile.Name'],
+  { object: 'User', table: 'user', fields: ['Id', 'Name', 'Email', 'IsActive', 'SystemModstamp', 'UserRole.Name', 'Profile.Name', 'EmployeeNumber'],   // EmployeeNumber = Callyzer employee_code (sql/060)
     flatten: { 'UserRole.Name': 'userrole_name', 'Profile.Name': 'profile_name' } },
   { object: 'Course__c', table: 'course__c', fields: ['Id', 'Name', 'IsDeleted', 'SystemModstamp'], queryAll: true },
   { object: 'Lead_Master__c', table: 'lead_master__c', fields: LEAD_MASTER_FIELDS, queryAll: true,

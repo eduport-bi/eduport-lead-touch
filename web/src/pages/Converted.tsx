@@ -1,4 +1,4 @@
-import { useState, type ReactNode } from 'react';
+import { useMemo, useState, type ReactNode } from 'react';
 import { useApi } from '../lib/api';
 import { useFilters, type ListDim } from '../lib/filters';
 import { fmt1, fmtINR, fmtInt, fmtPct, fmtDateTime } from '../lib/format';
@@ -110,9 +110,12 @@ export default function Converted() {
   const [pm, setPm] = useState<'all' | 'm0' | 'm1'>(() => { try { return (localStorage.getItem('lt-pm') as 'all' | 'm0' | 'm1') || 'all'; } catch { return 'all'; } });
   const changePm = (v: 'all' | 'm0' | 'm1') => { setPm(v); try { localStorage.setItem('lt-pm', v); } catch { /* ignore */ } };
   // what the Class filter means comes from the filter bar's Lead class / Purchased class switch (params.class_on, 2026-11-23)
-  const q = useApi<Resp>('/converted', { ...params, course, pm });
+  // two requests (2026-11-30): every card but Turnaround and the first-touch views, then those two (the slow part) - the page no longer waits
+  const q = useApi<Resp>('/converted', { ...params, course, pm, part: 'main' });
+  const qs = useApi<Partial<Resp>>('/converted', { ...params, course, pm, part: 'slow' });
   const [tat, setTat] = useState<'created' | 'touch'>('created');
-  const d = q.data?.data;
+  const main = q.data?.data, slow = qs.data?.data;
+  const d = useMemo(() => (main ? { ...main, ...(slow ? { tat: slow.tat ?? main.tat, by_first_touch_point: slow.by_first_touch_point ?? [], by_first_source: slow.by_first_source ?? [], by_first_medium: slow.by_first_medium ?? [], by_first_campaign: slow.by_first_campaign ?? [], by_first_staff: slow.by_first_staff ?? [] } : {}) } as Resp : undefined), [main, slow]);
   const k = d?.kpis;
   const def = d?.definitions ?? {};
   const [drill, setDrill] = useState<Drill | null>(null);
@@ -138,7 +141,7 @@ export default function Converted() {
   ];
 
   const card = (title: string, rows: Dim[] | undefined, drillDim: string, tone: string, opts: ConvCardOpts = {}, control?: ReactNode, cardKey?: string, shownTitle?: string) => (
-    <ConvCard key={cardKey ?? title} control={control} fileName={title} title={shownTitle ?? title} rows={rows} tone={tone} opts={opts} cols={opts.cols ?? dimCols} loading={q.isLoading} error={q.error} onRetry={q.refetch}
+    <ConvCard key={cardKey ?? title} control={control} fileName={title} title={shownTitle ?? title} rows={rows} tone={tone} opts={opts} cols={opts.cols ?? dimCols} loading={q.isLoading || (!!cardKey && touchMode[cardKey] === 'first' && qs.isLoading)} error={q.error} onRetry={q.refetch}
       help={opts.help ?? def.credit} selected={opts.pick ? opts.pick.selected : opts.filterDim ? (f.lists[opts.filterDim] ?? []) : []}
       onRow={(key) => (opts.pick ? opts.pick.toggle(key) : opts.filterDim ? toggleValue(opts.filterDim, key) : open(`${title} · ${key}`, drillDim, key))}
       onApply={opts.pick ? opts.pick.set : opts.filterDim ? (keys) => setList(opts.filterDim!, keys) : undefined} />
@@ -211,7 +214,7 @@ export default function Converted() {
         {pair('Staff-wise', 'tone-pink', { rows: d?.by_last_staff, drill: 'last_touch_staff', opts: { filterDim: 'staff', asTable: true } }, { rows: d?.by_first_staff, drill: 'first_touch_staff', opts: { asTable: true } })}
         {pair('Medium wise conversion', 'tone-green', { rows: d?.by_last_medium, drill: 'last_touch_medium', opts: { filterDim: 'medium', asTable: true } }, { rows: d?.by_first_medium, drill: 'first_touch_medium', opts: { asTable: true } })}
         {pair('Campaign wise conversion', 'tone-brand', { rows: d?.by_last_campaign, drill: 'last_touch_campaign', opts: { filterDim: 'campaign', asTable: true } }, { rows: d?.by_first_campaign, drill: 'first_touch_campaign', opts: { asTable: true } })}
-        <ChartCard title="Turnaround time" tone="tone-green" help={def.tat} loading={q.isLoading} error={q.error} rows={d?.tat?.[tat]?.buckets ?? []} height={240}
+        <ChartCard title="Turnaround time" tone="tone-green" help={def.tat} loading={q.isLoading || qs.isLoading} error={q.error ?? qs.error} rows={d?.tat?.[tat]?.buckets ?? []} height={240}
           subtitle={d?.tat ? `${fmtInt(d.tat[tat].leads)} paying users · median ${d.tat[tat].median_days == null ? '–' : fmt1(d.tat[tat].median_days)} d · average ${d.tat[tat].avg_days == null ? '–' : fmt1(d.tat[tat].avg_days)} d` : 'days to the first payment'}
           actions={<Segmented size="xs" value={tat} onChange={setTat} options={[
             { value: 'created', label: 'Lead created → paid', title: 'days from the lead\'s creation day to the user\'s first valid payment day' },

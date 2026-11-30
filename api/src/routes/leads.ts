@@ -150,7 +150,7 @@ leads.get('/leads/:id{[a-zA-Z0-9]+}', (c) =>
         SELECT l.id AS lead_id, l.name AS lead_name, l.createddate AS created_at, analytics.ist_date(l.createddate) AS created_date,
                l.first_name__c AS first_name, l.last_name__c AS last_name, l.mobile_number__c AS mobile, l.email__c AS email,
                analytics.phone_key(l.mobile_number__c) AS phone_key, analytics.phone_key_valid(l.mobile_number__c) AS phone_valid,
-               l.class__c AS class_raw, analytics.class_group(l.class__c) AS class_group,
+               l.class__c AS class_raw, analytics.lead_class_group(l.id, l.class__c) AS class_group,
                COALESCE(NULLIF(btrim(l.lead_source__c), ''), '(blank)') AS lead_source,
                COALESCE(NULLIF(btrim(l.lead_stage__c), ''), '(blank)') AS lead_stage, l.lead_type__c AS lead_type, l.priority__c AS priority,
                l.district__c AS district, l.city__c AS city, l.ownerid AS owner_id, COALESCE(u.name, l.ownerid::text) AS owner_name,

@@ -278,6 +278,65 @@ async function syncIcStatusHistory(s: SfSession): Promise<void> {
   }
 }
 
+// ---------------------------------------------------------------- BDE actions, one row each with who did it (sql/061, 2026-11-30)
+// For the BDE activity check on Lead Call Analytics: every stage change, IC status change and follow-up task (Task), with its CreatedById,
+// kept as it comes (salesforce.lead_stage / ic_status keep only the latest change and lead_calls only a per-lead summary). Three
+// watermarks (history / task CreatedDate); the first load starts on BDE_EVENTS_SINCE (default 16 Oct 2026, when Callyzer starts).
+const BDE_KEYS = { stage: 'BDE_events_stage', ic: 'BDE_events_ic', task: 'BDE_events_task' } as const;
+async function syncBdeEvents(s: SfSession): Promise<void> {
+  const floor = process.env.BDE_EVENTS_SINCE || '2026-10-15T18:30:00Z';
+  const clean = (v: unknown) => (v == null ? null : String(v).replace(/^[\s\u2060\u00a0]+/, '').trim() || null);   // picklists carry invisible leading chars
+  const specs: { kind: keyof typeof BDE_KEYS; q: (dt: string[]) => string; row: (r: Record<string, unknown>) => Record<string, unknown> | null }[] = [
+    { kind: 'stage',
+      q: (dt) => `SELECT Id, ParentId, OldValue, NewValue, CreatedDate, CreatedById FROM Lead_Master__History WHERE ${[`Field = 'Lead_Stage__c'`, ...dt].join(' AND ')} ORDER BY CreatedDate ASC`,
+      row: (r) => ({ id: String(r.Id), kind: 'stage', lead_id: String(r.ParentId), ic_id: null, old_value: clean(r.OldValue), new_value: clean(r.NewValue), actor_id: r.CreatedById == null ? null : String(r.CreatedById), owner_id: null, subject: null, at: String(r.CreatedDate) }) },
+    { kind: 'ic',
+      q: (dt) => `SELECT Id, ParentId, Parent.Lead_Master__c, OldValue, NewValue, CreatedDate, CreatedById FROM Interested_Course__History WHERE ${[`Field = 'Status__c'`, ...dt].join(' AND ')} ORDER BY CreatedDate ASC`,
+      row: (r) => ({ id: String(r.Id), kind: 'ic', lead_id: (r.Parent as { Lead_Master__c?: string | null } | null)?.Lead_Master__c ?? null, ic_id: String(r.ParentId), old_value: clean(r.OldValue), new_value: clean(r.NewValue), actor_id: r.CreatedById == null ? null : String(r.CreatedById), owner_id: null, subject: null, at: String(r.CreatedDate) }) },
+    { kind: 'task',
+      q: (dt) => `SELECT Id, WhatId, CreatedDate, CreatedById, OwnerId, Reason__c, Subject, TYPEOF What WHEN Interested_Course__c THEN Lead_Master__c WHEN Lead_Master__c THEN Id END FROM Task WHERE What.Type IN ('Lead_Master__c', 'Interested_Course__c') AND ${dt.join(' AND ')} ORDER BY CreatedDate ASC`,
+      row: (r) => {
+        const what = r.What as { Lead_Master__c?: string | null; Id?: string | null } | null;
+        const onIc = !String(r.WhatId ?? '').startsWith('a02');
+        return { id: String(r.Id), kind: 'task', lead_id: what?.Lead_Master__c ?? what?.Id ?? null, ic_id: onIc ? String(r.WhatId) : null, old_value: null, new_value: clean(r.Reason__c),
+          actor_id: r.CreatedById == null ? null : String(r.CreatedById), owner_id: r.OwnerId == null ? null : String(r.OwnerId), subject: r.Subject == null ? null : String(r.Subject).slice(0, 200), at: String(r.CreatedDate) };
+      } },
+  ];
+  for (const spec of specs) {
+    const key = BDE_KEYS[spec.kind];
+    const since = await getState(key);
+    const windows = dateTerms(since, floor);
+    console.log(`[${key}] ${since ? `incremental since ${since.toISOString()}` : `FULL load (since ${floor})`}`);
+    let n = 0; let maxStamp: string | null = since?.toISOString() ?? null; const t0 = Date.now();
+    const flush = async (buf: Map<string, Record<string, unknown>>) => {
+      if (!buf.size) return;
+      await sql`
+        INSERT INTO salesforce.bde_events ${sql([...buf.values()], 'id', 'kind', 'lead_id', 'ic_id', 'old_value', 'new_value', 'actor_id', 'owner_id', 'subject', 'at')}
+        ON CONFLICT (id) DO UPDATE SET lead_id = EXCLUDED.lead_id, ic_id = EXCLUDED.ic_id, old_value = EXCLUDED.old_value, new_value = EXCLUDED.new_value,
+          actor_id = EXCLUDED.actor_id, owner_id = EXCLUDED.owner_id, subject = EXCLUDED.subject, at = EXCLUDED.at, _synced_at = now()`;
+    };
+    try {
+      let buf = new Map<string, Record<string, unknown>>();
+      for (const dt of windows) for await (const page of soql(s, spec.q(dt), false)) {
+        for (const rec of page) {
+          const row = spec.row(rec); if (!row) continue;
+          buf.set(String(row.id), row);
+          const at = String(row.at); if (!maxStamp || at > maxStamp) maxStamp = at;
+          n++;
+          if (buf.size >= BATCH) { await flush(buf); buf = new Map(); }
+        }
+        if (n % 50000 < 2000) console.log(`[${key}] ${n} rows...`);
+      }
+      await flush(buf);
+      await setState(key, maxStamp, n, null);
+      console.log(`[${key}] done: ${n} rows in ${((Date.now() - t0) / 1000).toFixed(1)}s (watermark ${maxStamp})`);
+    } catch (e) {
+      await setState(key, null, n, e instanceof Error ? e.message : String(e));
+      throw e;
+    }
+  }
+}
+
 const CALLS_KEY = 'Lead_Calls';
 interface CallAgg { lead_id: string; calls: number; first_call_at: string; last_call_at: string; last_reason: string | null; last_call_status: string | null; last_owner_id: string | null; last_subject: string | null; last_comment: string | null; call_days: string[]; _synced_at: Date }
 /** IST calendar day of a Salesforce timestamp (the dashboard's day boundary) */
@@ -624,7 +683,9 @@ async function refreshViews(): Promise<void> {
   // the nightly run rewrites them with CLUSTER (exclusive lock while it runs, so a manual daytime "Sync now" skips it). The VACUUM below
   // then rebuilds their visibility maps.
   if (NIGHTLY) {
-    for (const [view, index] of [['analytics.mv_touch_flat', 'mv_touch_flat_date'], ['analytics.mv_lead_lite', 'mv_lead_lite_created_inc']] as const) {
+    // + callyzer.calls in phone-number order (2026-11-30): Lead Call Analytics reads a lead's calls by number; in load order (staff by
+    // staff) one lead's calls sat on many pages and a cold view took ~25 s instead of ~4 s
+    for (const [view, index] of [['analytics.mv_touch_flat', 'mv_touch_flat_date'], ['analytics.mv_lead_lite', 'mv_lead_lite_created_inc'], ['callyzer.calls', 'calls_number_time']] as const) {
       const t1 = Date.now();
       await sql.begin(async (tx) => {
         await tx`SET LOCAL statement_timeout = 0`;
@@ -639,7 +700,9 @@ async function refreshViews(): Promise<void> {
   // days (dead rows stay under its 20% threshold). VACUUM must run outside a transaction, one statement each.
   // + interested courses (sql/058, 2026-11-28): the Overview IC cards read them through a covering index, which answers from the index
   // alone only while the visibility map is current; the daily upserts clear it and autovacuum comes days later
-  for (const r of [...rows, { view_name: 'salesforce.interested_course__c' }]) {
+  // + the Callyzer tables (sql/059): the daily upserts add ~15k calls; without fresh statistics the planner takes the call set for a
+  // few hundred rows and the Lead Call Analytics statement turns into nested loops over 50k calls (seen 2026-11-30: > 80 s)
+  for (const r of [...rows, { view_name: 'salesforce.interested_course__c' }, { view_name: 'callyzer.calls' }, { view_name: 'callyzer.employees' }]) {
     const t1 = Date.now();
     await sql.unsafe(`VACUUM (ANALYZE) ${r.view_name}`).catch((e: unknown) => console.log(`[refresh] vacuum ${r.view_name} failed: ${e instanceof Error ? e.message : String(e)}`));
     console.log(`[refresh] vacuumed ${r.view_name} in ${((Date.now() - t1) / 1000).toFixed(1)}s`);
@@ -671,6 +734,7 @@ async function main(): Promise<void> {
   // role-level statement_timeout (set for the web app's protection) must not cut the bulk load or the refresh
   await sql`SET statement_timeout = 0`;
   await sql`SET default_transaction_read_only = off`;
+  if (process.env.ONLY_STEP === 'bde_events') { await syncBdeEvents(await login()); return; }   // one-off load of the BDE events, nothing else
   if (!REFRESH_ONLY) {
     const specs = OBJECTS.filter((o) => wanted(o.key ?? o.object) || (o.key && wanted(o.object)));
     if (specs.length) {
@@ -689,6 +753,11 @@ async function main(): Promise<void> {
     if (wanted(CALLS_KEY)) {
       const s = await login();
       await syncCallSummary(s);
+    }
+    // BDE actions for the activity check (sql/061); a failure is logged and the sync carries on
+    if (wanted('bde_events')) {
+      try { const s = await login(); await syncBdeEvents(s); }
+      catch (e) { console.log(`[bde_events] failed: ${e instanceof Error ? e.message : String(e)}`); }
     }
     await syncAppTables();
     // Callyzer call log, Sales staff only (sql/059, 2026-11-28); a failure here is logged and does not stop the refresh

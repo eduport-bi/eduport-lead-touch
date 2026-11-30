@@ -14,7 +14,7 @@ export function KpiTile({ title, value, sub, def, tone, icon, onClick, split, sm
   return (
     <div className={`card ${tone} flex h-full flex-col ${className ?? ''} ${onClick ? 'cursor-pointer transition hover:border-accent/40 hover:shadow-pop' : ''}`} onClick={onClick} title={onClick ? 'Click to see the leads' : undefined}>
       <div className="flex items-start justify-between gap-2">
-        <div className="line-clamp-2 text-[11px] font-medium leading-tight text-ink-3" title={title}>{titleCase(title)}</div>
+        <div className="min-w-0 break-words text-[11px] font-medium leading-tight text-ink-3" title={title}>{titleCase(title)}</div>
         {def && <span onClick={(e) => e.stopPropagation()}><Popover align="right" width="w-80" trigger={<button className="rounded p-0.5 text-ink-3 hover:text-ink"><Icon.Help /></button>}><div className="text-xs leading-relaxed text-ink-2">{def}</div></Popover></span>}
       </div>
       <div className="mt-2 flex items-end justify-between gap-2">

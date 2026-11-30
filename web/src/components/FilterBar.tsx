@@ -32,12 +32,12 @@ function Cell({ label, children, span, onClick, active, title, disabled }: { lab
     : <div className={cls} title={title}>{inner}</div>;
 }
 /** two-option switch in the pane's value line: 24 px high, the same 13 px text as every value, selected = white on orange */
-function Seg<T extends string>({ value, onChange, options, stretch }: { value: T; onChange: (v: T) => void; options: { value: T; label: string; title?: string }[]; stretch?: boolean }) {
+function Seg<T extends string>({ value, onChange, options, stretch, tight }: { value: T; onChange: (v: T) => void; options: { value: T; label: string; title?: string }[]; stretch?: boolean; tight?: boolean }) {
   return (
     <span className={`${stretch ? 'flex w-full' : 'inline-flex'} h-6 shrink-0 rounded-md bg-surface-2 p-0.5`}>
       {options.map((o) => (
         <button key={o.value} type="button" title={o.title} onClick={() => onChange(o.value)}
-          className={`${stretch ? 'flex-1' : ''} rounded px-3 text-[13px] leading-none transition ${value === o.value ? 'bg-accent text-white shadow-sm' : 'text-ink-3 hover:text-ink'}`}>{titleCase(o.label)}</button>
+          className={`${stretch ? 'flex-1' : ''} rounded ${tight ? 'px-2' : 'px-3'} text-[13px] leading-none transition ${value === o.value ? 'bg-accent text-white shadow-sm' : 'text-ink-3 hover:text-ink'}`}>{titleCase(o.label)}</button>
       ))}
     </span>
   );
@@ -107,7 +107,7 @@ export function FilterBar({ mode }: { mode?: 'payment' | 'calls' } = {}) {
               <span className="h-5 w-px shrink-0 bg-line" />
               {mode === 'calls'
                 // Lead Call Analytics (2026-11-28): a third basis, the call date = every call dated in the range
-                ? <Seg<Basis | 'call'> value={cf.basis === 'call' ? 'call' : f.basis} onChange={(b) => { if (b === 'call') setCallFilters({ basis: 'call' }); else { setCallFilters({ basis: 'lead' }); set({ basis: b }); } }}
+                ? <Seg<Basis | 'call'> tight value={cf.basis === 'call' ? 'call' : f.basis} onChange={(b) => { if (b === 'call') setCallFilters({ basis: 'call' }); else { setCallFilters({ basis: 'lead' }); set({ basis: b }); } }}
                     options={[{ value: 'created', label: 'Created', title: 'Leads created in the range, with their calls since creation' }, { value: 'touch', label: 'Touch', title: 'Leads touched in the range, with their calls since the touch' }, { value: 'call', label: 'Call', title: 'Every call dated in the range, whatever the lead' }]} />
                 : <Seg<Basis> value={f.basis} onChange={(basis) => set({ basis })}
                 options={[{ value: 'created', label: 'Created', title: 'Dates are the lead created date: leads created in the range (with all their touches)' }, { value: 'touch', label: 'Touch', title: 'Dates are the touch date: touches dated in the range' }]} />}
@@ -142,27 +142,21 @@ export function FilterBar({ mode }: { mode?: 'payment' | 'calls' } = {}) {
           {mode === 'calls' && <>
             {picker(quick[0]!)}
             {/* call filters (2026-11-28): which leads count (called or not) and which calls count */}
-            <Cell label="Calls by" active={cf.by !== 'all'}>
-              <Seg value={cf.by} onChange={(by) => setCallFilters({ by })} stretch options={[
-                { value: 'all', label: 'Anyone', title: 'a call by any Callyzer user counts' }, { value: 'owner', label: 'Lead owner', title: 'only calls made by the owner of the lead' },
-              ]} />
-            </Cell>
+            {/* Converted always = connected leads; the Converted switch was removed (user, 2026-11-30) */}
             {cf.basis !== 'call' && <Cell label="Leads" active={cf.called !== 'all'}>
-              <Seg value={cf.called} onChange={(called) => setCallFilters({ called })} stretch options={[
-                { value: 'all', label: 'All' }, { value: 'called', label: 'Called', title: 'leads with at least one call after the touch or creation' },
-                { value: 'not_called', label: 'Not called', title: 'leads with no call after the touch or creation' }, { value: 'connected', label: 'Connected', title: 'leads with a connected call' },
-              ]} />
+              {/* a drop-down, not four buttons (2026-11-30): the calls page fits its filters on two rows */}
+              <select className="h-6 w-full min-w-0 cursor-pointer bg-transparent text-[13px] outline-none" value={cf.called} title="Which leads count: all, called since they came in, never called, or connected"
+                onChange={(e) => setCallFilters({ called: e.target.value as typeof cf.called })}>
+                <option value="all">All</option><option value="called">Called</option><option value="not_called">Not Called</option><option value="connected">Connected</option>
+              </select>
             </Cell>}
             <Cell label="Call type" active={cf.callType !== 'all'}>
-              <Seg value={cf.callType} onChange={(callType) => setCallFilters({ callType })} stretch options={[
-                { value: 'all', label: 'All' }, { value: 'outgoing', label: 'Outgoing' }, { value: 'incoming', label: 'Incoming' }, { value: 'missed', label: 'Missed' },
-              ]} />
+              <select className="h-6 w-full min-w-0 cursor-pointer bg-transparent text-[13px] outline-none" value={cf.callType} title="Which calls count"
+                onChange={(e) => setCallFilters({ callType: e.target.value as typeof cf.callType })}>
+                <option value="all">All</option><option value="outgoing">Outgoing</option><option value="incoming">Incoming</option><option value="missed">Missed</option>
+              </select>
             </Cell>
-            <Cell label="Talk time" active={cf.minTalk !== '0'}>
-              <Seg value={cf.minTalk} onChange={(minTalk) => setCallFilters({ minTalk })} stretch options={[
-                { value: '0', label: 'Any' }, { value: '30', label: '30 s+' }, { value: '120', label: '2 min+' },
-              ]} />
-            </Cell>
+            {/* the Talk time filter was removed (user, 2026-11-30): every call counts whatever its length */}
           </>}
           {mode === 'calls' ? null : mode === 'payment' ? picker(quick[0]!) : (() => {
             // ONE Class card (2026-11-26): the class picker, what the class means (lead / purchased) and the match tick box, side by side
@@ -193,6 +187,24 @@ export function FilterBar({ mode }: { mode?: 'payment' | 'calls' } = {}) {
           })()}
         </div>
         <div className={row}>
+          {/* two rows on the calls page (2026-11-30): Enough effort sits with the lead pickers */}
+          {mode === 'calls' && <>
+              {/* the Enough effort rule (2026-11-30): N calls made, or a connected call of at least this long */}
+              <Cell label={<span className="normal-case"><span className="uppercase">Enough effort</span> = {[cf.effCalls === 'off' ? null : `${cf.effCalls}+ calls`, cf.effConn === 'off' && cf.effCalls !== 'off' ? null : `a connect${cf.effConn === '30' ? ' of 30 s+' : cf.effConn === '120' ? ' of 2 min+' : ''}`].filter(Boolean).join(' or ')}</span>}
+                active={cf.effCalls !== '3' || cf.effConn !== 'any'}>
+                <span className="shrink-0 text-[11px] text-ink-3">Calls</span>
+                <Seg tight value={cf.effCalls} onChange={(effCalls) => setCallFilters(effCalls === 'off' && cf.effConn === 'off' ? { effCalls, effConn: 'any' } : { effCalls })} options={[
+                  { value: '2', label: '2+' }, { value: '3', label: '3+' }, { value: '4', label: '4+' }, { value: '5', label: '5+' },
+                  { value: 'off', label: 'Any', title: 'the number of calls does not count: only the connected call below' },
+                ]} />
+                <span className="h-5 w-px shrink-0 bg-line" />
+                <span className="shrink-0 text-[11px] text-ink-3">or connected</span>
+                <Seg<'any' | '30' | '120' | 'off'> tight value={cf.effConn} onChange={(effConn) => setCallFilters({ effConn })} options={([
+                  { value: 'any', label: 'Any', title: 'any connected call counts as enough' }, { value: '30', label: '30 s+', title: 'a connected call of 30 seconds or more' },
+                  { value: '120', label: '2 min+', title: 'a connected call of 2 minutes or more' }, { value: 'off', label: 'No', title: 'connecting does not count; only the number of calls' },
+                ] as { value: 'any' | '30' | '120' | 'off'; label: string; title: string }[]).filter((o) => !(o.value === 'off' && cf.effCalls === 'off'))} />
+              </Cell>
+            </>}
           {quick.slice(1).map(picker)}
           {/* named filter views (2026-11-26): Views opens / manages them, Save names the current filters as a new view. The single saved
               "Default" filter set was removed at the user's request. */}

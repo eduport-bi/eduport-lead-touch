@@ -15,7 +15,7 @@ export const DRAFT_PAGES = typeof location !== 'undefined' && (location.hostname
 export const NAV = [
   { to: '/', label: 'Overview', icon: <Icon.Home /> },
   { to: '/converted', label: 'Converted', icon: <Icon.Spark /> },
-  { to: '/calls', label: 'Lead Call Analytics', icon: <Icon.Touch /> },   // DRAFT, sample data
+  { to: '/calls', label: 'Lead Call Analytics', icon: <Icon.Touch /> },   // real Callyzer data, live since 2026-11-30
   { to: '/analysis', label: 'Analysis', icon: <Icon.Table /> },
   { to: '/leads', label: 'Lead Explorer', icon: <Icon.Users /> },
 ];
@@ -24,8 +24,7 @@ export function AppShell() {
   const { data: meta, error } = useMeta();
   const { dark, toggle } = useTheme();
   const { user } = useAuth();
-  // Lead Call Analytics is sample data until Callyzer is connected: only on the preview (2026-11-28)
-  const all = DRAFT_PAGES ? NAV : NAV.filter((n) => n.to !== '/calls');
+  const all = NAV;
   const base = canExplore(user?.role) ? all : all.filter((n) => n.to !== '/leads');
   const nav = user?.role === 'admin' ? [...base, { to: '/access', label: 'Access', icon: <Icon.Users /> }] : base;
   const asOf = meta?.dataAsOf;
