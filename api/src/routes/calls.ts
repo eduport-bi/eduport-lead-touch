@@ -400,8 +400,26 @@ async function runCalls(sql: Sql, f: Filters, periods: Periods, q: Record<string
     };
 }
 
-// a cold view (after a sync or an upload) can pass the 20-odd second default limit when several run at once: its own, longer one
-calls.get('/calls', (c) => handle(c, ({ sql, f, periods, q }) => runCalls(sql, f, periods, q, null)));
+/**
+ * Every Calls calculation (the page, its lead lists, the CSV) runs through here (user, 2026-12-01):
+ *  - work_mem 32MB for this statement only (SET LOCAL; the rest of the dashboard keeps the 3.5 MB default). Measured on the Mumbai Micro:
+ *    Created basis, 30 days: 15.4 s -> 3.4 s, every disk sort gone. A role-wide setting was refused: on 1 GB of RAM many queries at once could
+ *    run it out of memory.
+ *  - ONE Calls calculation at a time across every Worker instance: a transaction advisory lock in Postgres (the in-memory single flight in
+ *    handle() only joins identical views inside one isolate). A second view waits for the first; after lock_timeout it gives up with an error.
+ *    The lock ends with the transaction.
+ */
+async function heavyCalls<T>(sql: Sql, timeout: string, fn: (tx: Sql) => Promise<T>): Promise<T> {
+  return (await sql.begin(async (tx) => {
+    await tx.unsafe(`SET LOCAL statement_timeout = '${timeout}'`);
+    await tx`SET LOCAL lock_timeout = '90s'`;
+    await tx`SET LOCAL work_mem = '32MB'`;
+    await tx`SELECT pg_advisory_xact_lock(7301, 1)`;   // 7301/1 = the Calls calculation (no other lock uses this pair)
+    return fn(tx as unknown as Sql);
+  })) as T;
+}
+
+calls.get('/calls', (c) => handle(c, ({ sql, f, periods, q }) => heavyCalls(sql, '120s', (tx) => runCalls(tx, f, periods, q, null))));
 
 // the leads behind any number of the page (GET /api/calls/leads: page, limit, sort, dir, q = search; cm, cdim, cval = which number)
 const CALL_LEAD_COLS = ['lead_name', 'first_name', 'last_name', 'mobile', 'lead_stage', 'class_group', 'lead_source', 'owner_name', 'touch_point',
@@ -412,7 +430,7 @@ calls.get('/calls/leads', (c) =>
   handle(c, async ({ sql, f, periods, q, role }) => {
     const page = intParam(q, 'page', 1, 1, 100000); const limit = intParam(q, 'limit', 50, 10, 500);
     // a cold 30-day list runs the page's whole chain (about 20 s on the Micro database): its own, longer time limit
-    const rows = (await sql.begin(async (tx) => { await tx`SET LOCAL statement_timeout = '120s'`; return runCalls(tx as unknown as Sql, f, periods, q, { limit, offset: (page - 1) * limit }); })) as Record<string, unknown>[];
+    const rows = (await heavyCalls(sql, '120s', (tx) => runCalls(tx, f, periods, q, { limit, offset: (page - 1) * limit }))) as Record<string, unknown>[];
     const total = Number(rows[0]?.total_rows ?? 0);
     return { page, limit, total, rows: rows.map((r) => { const { total_rows: _t, ...rest } = maskLead(r, role); return rest; }), masked: role === 'viewer', columns: CALL_LEAD_COLS };
   }));
@@ -420,7 +438,7 @@ calls.get('/calls/leads.csv', (c) => {
   const q = c.req.query(); const f = parseFilters(q); const periods = resolvePeriods(f); const role = c.get('user').role;
   const cap = Number.parseInt(c.env.EXPORT_ROW_CAP ?? '50000', 10) || 50000;
   return csvStream(c, { cols: CALL_LEAD_COLS, cap, pageSize: cap, filename: `call_leads_${periods.current.from}_${periods.current.to}.csv`, mask: (r) => maskLead(r, role),
-    fetchPage: async (sql, limit, offset) => (await sql.begin(async (tx) => { await tx`SET LOCAL statement_timeout = '300s'`; return runCalls(tx as unknown as Sql, f, periods, q, { limit, offset }); })) as Record<string, unknown>[] });
+    fetchPage: async (sql, limit, offset) => (await heavyCalls(sql, '300s', (tx) => runCalls(tx, f, periods, q, { limit, offset }))) as Record<string, unknown>[] });
 });
 
 /**
