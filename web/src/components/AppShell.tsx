@@ -1,3 +1,4 @@
+import { useEffect, useRef, useState } from 'react';
 import { NavLink, Outlet, useLocation } from 'react-router-dom';
 import { useMeta } from '../hooks/useMeta';
 import { useTheme } from '../lib/palette';
@@ -28,6 +29,17 @@ export function AppShell() {
   const base = canExplore(user?.role) ? all : all.filter((n) => n.to !== '/leads');
   const nav = user?.role === 'admin' ? [...base, { to: '/access', label: 'Access', icon: <Icon.Users /> }] : base;
   const asOf = meta?.dataAsOf;
+  // the filter pane stays under the top bar while the page scrolls (user, 2026-12-01); the top bar's height changes when it wraps, so it is
+  // measured. Once scrolled, the pane gets a solid backing so the cards do not show through. Only on screens at least 500 px tall (a phone held sideways keeps it scrolling).
+  const headerRef = useRef<HTMLElement>(null);
+  const [headerH, setHeaderH] = useState(48);
+  const [scrolled, setScrolled] = useState(false);
+  useEffect(() => {
+    const el = headerRef.current; if (!el) return;
+    const ro = new ResizeObserver(() => setHeaderH(el.getBoundingClientRect().height)); ro.observe(el);
+    const onScroll = () => setScrolled(window.scrollY > 8); onScroll(); window.addEventListener('scroll', onScroll, { passive: true });
+    return () => { ro.disconnect(); window.removeEventListener('scroll', onScroll); };
+  }, []);
   // one sync a day (06:00 IST, 2026-11-25): data up to a day old is normal; amber only when the daily refresh was missed
   const stale = asOf?.refreshed_at ? Date.now() - new Date(asOf.refreshed_at).getTime() > 26 * 3600e3 : false;
   const updating = useUpdating();
@@ -72,7 +84,7 @@ export function AppShell() {
       </aside>
 
       <div className="flex min-w-0 flex-1 flex-col">
-        <header className="sticky top-0 z-40 flex items-center justify-between gap-2 border-b border-line bg-surface px-6 py-2.5">
+        <header ref={headerRef} className="sticky top-0 z-40 flex items-center justify-between gap-2 border-b border-line bg-surface px-6 py-2.5">
           <div className="flex items-center gap-2">
             <select className="input md:hidden" value={window.location.pathname} onChange={(e) => (window.location.href = e.target.value + window.location.search)}>
               {nav.map((n) => <option key={n.to} value={n.to}>{n.label}</option>)}
@@ -101,7 +113,11 @@ export function AppShell() {
           </div>
         </header>
         <main className="flex-1 px-6 pb-10 pt-4">
-          {!noFilters && <FilterBar mode={path.startsWith('/converted') ? 'payment' : path.startsWith('/calls') ? 'calls' : undefined} />}
+          {!noFilters && (
+            <div style={{ top: headerH }} className={`z-30 -mx-6 px-6 [@media(min-height:500px)]:sticky ${scrolled ? 'bg-surface-2 pt-2 shadow-[0_6px_12px_-10px_rgba(0,0,0,0.25)] [@media(max-height:499px)]:bg-transparent [@media(max-height:499px)]:pt-0 [@media(max-height:499px)]:shadow-none' : ''}`}>
+              <FilterBar mode={path.startsWith('/converted') ? 'payment' : path.startsWith('/calls') ? 'calls' : undefined} />
+            </div>
+          )}
           <ErrorBoundary label="page"><Outlet /></ErrorBoundary>
         </main>
       </div>
