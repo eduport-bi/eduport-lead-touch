@@ -1,6 +1,6 @@
 # Salesforce + production DB -> Supabase, once a day (06:00 IST, started by the Worker cron), then refresh the MVs.
 # Secrets (repo Settings -> Secrets and variables -> Actions):
-#   SF_CLIENT_ID, SF_CLIENT_SECRET, SF_LOGIN_URL, DATABASE_URL, SOURCE_DATABASE_URL
+#   SF_CLIENT_ID, SF_CLIENT_SECRET, SF_LOGIN_URL, NEW_DATABASE_URL (the Mumbai dashboard DB), SOURCE_DATABASE_URL
 # Manual runs: Actions -> "sync" -> Run workflow (tick "full" for a full reload).
 name: sync
 on:
@@ -47,7 +47,7 @@ jobs:
       SF_USERNAME: ${{ secrets.SF_USERNAME }}
       SF_PASSWORD: ${{ secrets.SF_PASSWORD }}
       SF_SECURITY_TOKEN: ${{ secrets.SF_SECURITY_TOKEN }}
-      DATABASE_URL: ${{ secrets.DATABASE_URL }}
+      DATABASE_URL: ${{ secrets.NEW_DATABASE_URL }}   # the Mumbai project; the plain DATABASE_URL secret is being retired (user, 2026-12-01)
       SOURCE_DATABASE_URL: ${{ secrets.SOURCE_DATABASE_URL }}
       UJRA_DATABASE_URL: ${{ secrets.UJRA_DATABASE_URL }}
       METABASE_URL: ${{ secrets.METABASE_URL }}
