@@ -38,13 +38,14 @@ jobs:
       - name: Copy (dump Singapore, restore into Mumbai)
         if: inputs.mode == 'copy'
         run: |
-          set -o pipefail
+          set +e +o pipefail
           n=$(psql "$DST" -At -c "SELECT count(*) FROM pg_namespace WHERE nspname IN ('salesforce','app','app_auth','callyzer','analytics')")
           if [ "$n" != "0" ]; then echo "Target already has $n of our schemas - refusing to overwrite."; exit 1; fi
           psql "$DST" -q -c "DO \$\$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'metabase_ro') THEN CREATE ROLE metabase_ro NOLOGIN; END IF; END \$\$;"
           t0=$(date +%s)
-          pg_dump "$SRC" -Fc -Z 6 -n salesforce -n app -n app_auth -n callyzer -n analytics --no-owner -f /tmp/lt.dump 2>&1 | sed -E 's#postgres(ql)?://[^ ]*#***#g' | grep -v '^$' | head -40
+          pg_dump "$SRC" -Fc -Z 6 -n salesforce -n app -n app_auth -n callyzer -n analytics --no-owner -f /tmp/lt.dump 2>&1 | sed -E 's#postgres(ql)?://[^ ]*#***#g' | grep -v '^$' | head -40 || true
           echo "dump: $(du -h /tmp/lt.dump | cut -f1) in $(( $(date +%s) - t0 )) s"
+          if [ ! -s /tmp/lt.dump ]; then echo "dump failed: file missing or empty"; exit 1; fi
           t1=$(date +%s)
           pg_restore -d "$DST" --no-owner -j 4 /tmp/lt.dump 2> /tmp/restore.err || true
           echo "restore: $(( $(date +%s) - t1 )) s, $(grep -c 'error:' /tmp/restore.err || true) errors"
