@@ -269,6 +269,10 @@ export default function Calls() {
     dim_by: srcBy, dim_split: split === 'none' ? '' : split, cmp_by: cmpBy,
   };
   const q = useApi<CallsResponse>('/calls', callParams);
+  // the lower part of the page (the Compare card, the BDE activity check) starts only once the page's own numbers are in (user, 2026-12-01):
+  // the three heavy Calls calculations at once shared the database's two cores and kept the tiles at 0 for longer.
+  // Done = answered or failed, nothing in flight (a filter change waits again).
+  const topDone = q.isFetched && !q.isFetching;
   const [drill, setDrill] = useState<Drill | null>(null);
   const openLeads = (title: string, cm: string, cdim = '', cval = '', more: Record<string, string> = {}) => setDrill({
     metric: 'leads', title, subtitle: 'the leads behind this number: same dates, filters and rules as the page',
@@ -276,7 +280,7 @@ export default function Calls() {
     extra: { ...callParams, cm, cdim, cval, ...more } });
   // the activity check reads the dates and lead filters only (not the call basis)
   const [actBy, setActBy] = useState('action');
-  const qa = useApi<ActivityResponse>('/calls/activity', { ...params, act_by: actBy });
+  const qa = useApi<ActivityResponse>('/calls/activity', { ...params, act_by: actBy }, { enabled: topDone });
   const ad = qa.data?.data;
   const [bdeSearch, setBdeSearch] = useState('');
   const [bdeAll, setBdeAll] = useState(false);
@@ -286,8 +290,8 @@ export default function Calls() {
   const d = q.data?.data;
   // the two Compare periods: their own dates, every other filter as on the page
   const ra = periodRange(cmpKind, cmpA), rb = periodRange(cmpKind, cmpB);
-  const qA = useApi<CallsResponse>('/calls', { ...callParams, from: ra?.from ?? f.from, to: ra?.to ?? f.to, preset: 'custom' }, { enabled: !!ra });
-  const qB = useApi<CallsResponse>('/calls', { ...callParams, from: rb?.from ?? f.from, to: rb?.to ?? f.to, preset: 'custom' }, { enabled: !!rb });
+  const qA = useApi<CallsResponse>('/calls', { ...callParams, from: ra?.from ?? f.from, to: ra?.to ?? f.to, preset: 'custom' }, { enabled: !!ra && topDone });
+  const qB = useApi<CallsResponse>('/calls', { ...callParams, from: rb?.from ?? f.from, to: rb?.to ?? f.to, preset: 'custom' }, { enabled: !!rb && topDone });
   const setKind = (k: CmpKind) => { const [a, b] = defaultPeriods(k); setCmpKind(k); setCmpA(a); setCmpB(b); };
 
   const k = d?.kpis;
