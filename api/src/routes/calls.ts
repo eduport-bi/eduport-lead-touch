@@ -406,17 +406,27 @@ async function runCalls(sql: Sql, f: Filters, periods: Periods, q: Record<string
  *    Created basis, 30 days: 15.4 s -> 3.4 s, every disk sort gone. A role-wide setting was refused: on 1 GB of RAM many queries at once could
  *    run it out of memory.
  *  - ONE Calls calculation at a time across every Worker instance: a transaction advisory lock in Postgres (the in-memory single flight in
- *    handle() only joins identical views inside one isolate). A second view waits for the first; after lock_timeout it gives up with an error.
- *    The lock ends with the transaction.
+ *    handle() only joins identical views inside one isolate). A second view retries until the first is done (see heavyCalls); after 90 s it gives up
+ *    with an error. The lock ends with the transaction.
  */
+// A waiter must NOT hold a database connection while it waits (2026-12-01: blocking pg_advisory_xact_lock waiters filled the 15-slot
+// session pool and every other card on the page came back empty). So: TRY the lock; when another Calls view has it, end the transaction
+// (the connection goes back to the pool), wait 1-2 s in the Worker and try again, for up to 90 s.
+const NO_LOCK = Symbol('no-lock');
 async function heavyCalls<T>(sql: Sql, timeout: string, fn: (tx: Sql) => Promise<T>): Promise<T> {
-  return (await sql.begin(async (tx) => {
-    await tx.unsafe(`SET LOCAL statement_timeout = '${timeout}'`);
-    await tx`SET LOCAL lock_timeout = '90s'`;
-    await tx`SET LOCAL work_mem = '32MB'`;
-    await tx`SELECT pg_advisory_xact_lock(7301, 1)`;   // 7301/1 = the Calls calculation (no other lock uses this pair)
-    return fn(tx as unknown as Sql);
-  })) as T;
+  const giveUp = Date.now() + 90_000;
+  for (;;) {
+    const r = (await sql.begin(async (tx) => {
+      const [g] = await tx`SELECT pg_try_advisory_xact_lock(7301, 1) AS ok`;   // 7301/1 = the Calls calculation (no other lock uses this pair)
+      if (!g?.ok) return NO_LOCK;
+      await tx.unsafe(`SET LOCAL statement_timeout = '${timeout}'`);
+      await tx`SET LOCAL work_mem = '32MB'`;
+      return { v: await fn(tx as unknown as Sql) };
+    })) as typeof NO_LOCK | { v: T };
+    if (r !== NO_LOCK) return r.v;
+    if (Date.now() > giveUp) throw Object.assign(new Error('Another Lead Call Analytics view is being worked out; please retry in a minute.'), { status: 503 });
+    await new Promise((res) => setTimeout(res, 1000 + Math.random() * 1000));
+  }
 }
 
 calls.get('/calls', (c) => handle(c, ({ sql, f, periods, q }) => heavyCalls(sql, '120s', (tx) => runCalls(tx, f, periods, q, null))));
