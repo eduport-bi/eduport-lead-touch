@@ -51,6 +51,7 @@ export function FilterBar({ mode }: { mode?: 'payment' | 'calls' } = {}) {
 
   const chips: { label: string; onRemove: () => void }[] = [];
   for (const [k, vals] of Object.entries(f.lists)) if (vals?.length && !QUICK_KEYS.has(k) && !(k === 'class_group' && mode === 'payment')) chips.push({ label: `${DIM_LABEL[k] ?? k}: ${vals.length > 2 ? `${vals.slice(0, 2).join(', ')} +${vals.length - 2}` : vals.join(', ')}`, onRemove: () => setList(k as ListDim, []) });
+  if (f.foundation) chips.push({ label: 'Foundation Only', onRemove: () => set({ foundation: false }) });
   for (const [k, v] of Object.entries(f.flags)) if (v) chips.push({ label: `${DIM_LABEL[k] ?? k}: ${v === '1' ? 'yes' : 'no'}`, onRemove: () => set((p) => ({ ...p, flags: { ...p.flags, [k]: undefined } })) });
   const moreCount = FILTER_MENU.filter((m) => !QUICK_KEYS.has(m.key) && f.lists[m.key]?.length).length;
   const quick = mode === 'payment' ? QUICK_PAYMENT : QUICK;
@@ -185,6 +186,12 @@ export function FilterBar({ mode }: { mode?: 'payment' | 'calls' } = {}) {
               </Cell>
             );
           })()}
+          {/* Foundation is a switch, not a class (user, 2026-12-02): on = every card and list keeps only the Foundation leads */}
+          {/* no heading (user, 2026-12-02): just the words and the switch */}
+          <div title="On = only leads with Foundation in any of their lead touches (campaign, course, medium, ad). Every card and list follows it."
+            className={`flex h-[50px] flex-none items-center gap-2 rounded-lg border bg-surface px-3 text-[13px] text-ink ${f.foundation ? 'border-accent/60' : 'border-line'}`}>
+            Foundation Only<Toggle checked={f.foundation} onChange={(foundation) => set({ foundation })} label="" />
+          </div>
         </div>
         <div className={row}>
           {/* two rows on the calls page (2026-11-30): Enough effort sits with the lead pickers */}

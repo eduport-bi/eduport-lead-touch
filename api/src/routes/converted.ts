@@ -2,7 +2,7 @@ import { Hono } from 'hono';
 import type { Sql } from 'postgres';
 import type { AppEnv, Role } from '../env';
 import { handle, intParam, maskEmail, maskName, maskPhone, pct, csvStream, timedAll, sortAnyColumn } from '../http';
-import { LIST_KEYS, parseFilters, resolvePeriods, sameClass, noStreamCovered, type Filters, type Frag, type Period } from '../filters';
+import { LIST_KEYS, parseFilters, resolvePeriods, sameClass, noStreamCovered, foundationCond, type Filters, type Frag, type Period } from '../filters';
 import { shapeTat, tatBucket, type TatRow } from './overview';
 
 /**
@@ -110,6 +110,7 @@ function payerWhere(sql: Sql, f: Filters, p: Period, q: Record<string, string>, 
   const pm = payMethod(q);
   const c: Frag[] = [payWindow(sql, p, grades, courses, pm)];
   if (f.dups !== '1') c.push(sql`true`);
+  if (f.foundation === '1') c.push(foundationCond(sql, sql`m.lead_id`));   // a payer with no Salesforce lead is never a Foundation lead
   for (const k of LIST_KEYS) {
     const col = PAYER_COLS[k]; const vals = f[k];
     if (!col || !vals?.length || k === skip) continue;
