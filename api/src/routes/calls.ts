@@ -122,7 +122,7 @@ async function runCalls(sql: Sql, f: Filters, periods: Periods, q: Record<string
     const plainLeads = f.dups !== '1' && !f.paid && !f.repeat && f.class_match !== '1' && f.foundation !== '1' && !f.converted && !f.pre_existing && !f.paid_touch
       && LIST_KEYS.every((k) => !(f[k] as string[] | undefined)?.length);
     const fcSql = sql`SELECT c.number_last10 AS phone_key, min(c.started_at) AS first_call FROM callyzer.calls c
-              WHERE c.started_at >= ${fromTs} AND c.started_at < ${toTs} AND c.employee_code IN (SELECT e.employee_code FROM callyzer.employees e WHERE e.department = 'Sales') GROUP BY 1`;
+              WHERE c.started_at >= ${fromTs} AND c.started_at < ${toTs} AND c.is_sales GROUP BY 1`;
     const leadSet = callBasis && plainLeads
       ? sql`
         SELECT l.lead_id, l.phone_key, l.lead_source, l.class_raw, l.class_group, l.owner_id, l.owner_name, l.lead_stage, fc.first_call AS came_in
@@ -131,7 +131,7 @@ async function runCalls(sql: Sql, f: Filters, periods: Periods, q: Record<string
       ? sql`
         SELECT DISTINCT ON (l.phone_key) l.lead_id, l.phone_key, l.lead_source, l.class_raw, l.class_group, l.owner_id, l.owner_name, l.lead_stage, fc.first_call AS came_in
         FROM (SELECT c.number_last10 AS phone_key, min(c.started_at) AS first_call FROM callyzer.calls c
-              WHERE c.started_at >= ${fromTs} AND c.started_at < ${toTs} AND c.employee_code IN (SELECT e.employee_code FROM callyzer.employees e WHERE e.department = 'Sales') GROUP BY 1) fc
+              WHERE c.started_at >= ${fromTs} AND c.started_at < ${toTs} AND c.is_sales GROUP BY 1) fc
         JOIN analytics.mv_lead_lite l ON l.phone_key = fc.phone_key AND l.phone_valid
         WHERE ${newLeadWhere(sql, f, null)}
         ORDER BY l.phone_key, l.created_at DESC, l.lead_id DESC`
@@ -144,7 +144,7 @@ async function runCalls(sql: Sql, f: Filters, periods: Periods, q: Record<string
         ${touch ? sql`LEFT JOIN (SELECT t.lead_id, min(t.touch_at) AS first_touch FROM analytics.mv_touch_flat t WHERE t.touch_date BETWEEN ${p.from} AND ${p.to} GROUP BY 1) ft ON ft.lead_id = l.lead_id` : sql``}
         WHERE ${newLeadWhere(sql, f, p, touch ? { scope: 'union' } : {})}`;
     // the Sales calls that count for a lead
-    const callCond = sql`c.employee_code IN (SELECT e.employee_code FROM callyzer.employees e WHERE e.department = 'Sales')
+    const callCond = sql`c.is_sales
       ${callBasis ? sql`AND c.started_at >= ${fromTs} AND c.started_at < ${toTs}` : sql`AND c.started_at >= l.came_in`}
       ${ctype ? sql`AND c.call_type = ${ctype}` : sql``}
       ${minTalk ? sql`AND c.duration_sec >= ${minTalk}` : sql``}`;
@@ -340,7 +340,7 @@ async function runCalls(sql: Sql, f: Filters, periods: Periods, q: Record<string
           FROM callyzer.calls c7
           WHERE c7.started_at > COALESCE((SELECT u.upto FROM analytics.mv_phone_call_hist_upto u), '-infinity'::timestamptz)
             AND c7.number_last10 IN (SELECT l.phone_key FROM l WHERE l.phone_key IS NOT NULL)
-            AND c7.employee_code IN (SELECT e.employee_code FROM callyzer.employees e WHERE e.department = 'Sales')
+            AND c7.is_sales
           GROUP BY 1) x
         GROUP BY 1),
       p0 AS MATERIALIZED (
