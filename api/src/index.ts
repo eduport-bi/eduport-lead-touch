@@ -5,6 +5,7 @@ import { authMiddleware, INTERNAL_HEADER, INTERNAL_ROLE_HEADER, INTERNAL_TOKEN }
 import { dataVersion, forgetVersion, memStats } from './cache';
 import { getSql, withSql } from './db';
 import { presetRange, savedQueryToApi } from './saved_filter';
+import { usageToUrl } from './usage';
 import { meta } from './routes/meta';
 import { filters } from './routes/filters';
 import { leads } from './routes/leads';
@@ -168,9 +169,24 @@ export async function warmTargets(env: Env, ctx: FetchCtx): Promise<{ url: strin
   } catch (e) {
     console.error('warm: saved filter sets not read', e instanceof Error ? e.message : e);
   }
+  // (2026-12-02) then the views people opened most in the last 7 days (app_auth.view_usage, sql/073), so their first visit after a sync
+  // is instant too. Capped: one refresh run may make at most ~50 sub-requests on the free Workers plan, so the list stays at MAX_WARM.
+  try {
+    const used = await withSql(env, ctx ?? { waitUntil: () => undefined }, async (sql) => {
+      await sql`DELETE FROM app_auth.view_usage WHERE day < current_date - 30`;   // keep a month
+      return sql<{ path: string; query: string; role: string }[]>`
+        SELECT u.path, u.query, u.role FROM app_auth.view_usage u WHERE u.day >= current_date - 7
+        GROUP BY 1, 2, 3 ORDER BY sum(u.hits) DESC LIMIT 60`;
+    });
+    for (const r of used) out.push({ url: usageToUrl(r.path, r.query), role: r.role === 'bde' ? 'bde' : 'analyst' });
+  } catch (e) {
+    console.error('warm: view usage not read', e instanceof Error ? e.message : e);
+  }
   const seen = new Set<string>();
-  return out.filter((t) => { const k = `${t.role} ${t.url}`; if (seen.has(k)) return false; seen.add(k); return true; });
+  return out.filter((t) => { const k = `${t.role} ${t.url}`; if (seen.has(k)) return false; seen.add(k); return true; }).slice(0, MAX_WARM);
 }
+/** at most this many views per refresh run (the free Workers plan stops a run after ~50 sub-requests) */
+const MAX_WARM = 44;
 // Refresh guard (2026-12-02): one warm run at a time. After a sync every view is a fresh calculation, a run takes 20-40 min, and the
 // 10-minute cron used to start new runs on top of it: 3-4 runs plus the visitors stalled the 1 GB Mumbai database twice on 2 Dec.
 // A run that dies leaves the key behind; it expires after WARM_LOCK_TTL (a cron invocation is stopped well before that).

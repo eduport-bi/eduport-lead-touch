@@ -4,6 +4,7 @@ import type { AppEnv, Role } from './env';
 import { getSql, release, withSql } from './db';
 import { parseFilters, resolvePeriods, type Filters, type Periods } from './filters';
 import { cacheGet, cacheKey, cachePut, dataVersion, KV_TTL_VERSIONED, packAnswer, unpackAnswer, wantsFresh } from './cache';
+import { recordView } from './usage';
 
 export interface Ctx { sql: Sql; f: Filters; periods: Periods; q: Record<string, string>; role: Role; }
 
@@ -48,6 +49,8 @@ export async function handle<T>(c: Context<AppEnv>, fn: (x: Ctx) => Promise<T>, 
     else { ttl = edge.ttl; key = await cacheKey({ version: `ttl${edge.ttl}`, build, mask, path: c.req.path, query: q, user: edge.perUser ? String(user.id ?? user.email) : undefined }); }
   }
 
+  // (2026-12-02) count each opening of a page view for the usage-based refresh (not the warm-up, not a page's own revalidation)
+  if (edge === 'version' && c.req.method === 'GET' && !revalidate && user.email !== 'warm-up') recordView(c.env, c.executionCtx, c.req.path, q, user.role);
   const json = (body: string, tag: string) => new Response(body, { status: 200, headers: { ...headers, 'Content-Type': 'application/json; charset=UTF-8', 'X-LT-Cache': tag, 'Access-Control-Expose-Headers': 'X-LT-Cache' } });
   // what a stored value means for this request: a hit (same version, or a ttl entry), a stale answer, or nothing usable
   const readStored = (raw: string): { body: string; fresh: boolean } => {
