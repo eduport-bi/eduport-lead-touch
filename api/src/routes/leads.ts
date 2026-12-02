@@ -173,7 +173,7 @@ leads.get('/leads/:id{[a-zA-Z0-9]+}', (c) =>
              (p.converted_at - l.created_date) AS days_to_convert, (p.converted_at < l.created_date) AS pre_existing_customer,
              t.total_touches, t.valid_touches, t.first_touch_at::text, t.last_touch_any_at::text
       FROM l CROSS JOIN p CROSS JOIN t CROSS JOIN a`;
-    const [leadRows, touches, ics, payments, calls, siblings] = await Promise.all([
+    const [leadRows, touches, ics, payments, calls, siblings, czRows] = await Promise.all([
       leadQ,
       // this lead's touches straight from the touch table (index on lead + date); sequence, gaps and credits computed over these rows only
       sql<Rec[]>`
@@ -242,13 +242,16 @@ leads.get('/leads/:id{[a-zA-Z0-9]+}', (c) =>
                             l.mobile_number__c AS mobile, k.matched_on
                      FROM keys k JOIN salesforce.lead_master__c l ON analytics.phone_key(l.mobile_number__c) = k.phone_key
                      WHERE l.id <> ${id} AND COALESCE(l.is_deleted__c, false) = false AND COALESCE(l.isdeleted, false) = false
-                     ORDER BY l.createddate LIMIT 20`,
+                     ORDER BY l.createddate LIMIT 20`,,
+      // (2026-12-02) the calls actually made, from Callyzer (Sales staff, matched on the phone number, history from 16 Oct 2026)
+      sql<Rec[]>`SELECT h.calls, h.first_call::text AS first_call, h.last_call::text AS last_call, h.last_conn::text AS last_conn, u.since::text AS since
+                 FROM analytics.mv_phone_call_hist h CROSS JOIN analytics.mv_phone_call_hist_upto u WHERE h.phone_key = ${pk}`
     ]);
     const lead = leadRows[0];
     if (!lead) throw Object.assign(new Error('lead not found'), { status: 404 });
     const l = maskRow(lead, role);
     for (const s of siblings) s.mobile = maskPhone(s.mobile as string | null, role);
-    return { lead: l, touches, ics, payments, calls: [] as Rec[], call_summary: calls[0] ?? null, siblings, masked: role === 'viewer' };
+    return { lead: l, touches, ics, payments, calls: [] as Rec[], call_summary: calls[0] ?? null, callyzer: czRows?.[0] ?? null, siblings, masked: role === 'viewer' };
   }, 0),
 );
 

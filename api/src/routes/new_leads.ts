@@ -2,7 +2,7 @@ import { Hono } from 'hono';
 import type { Sql } from 'postgres';
 import type { AppEnv, Role } from '../env';
 import { handle, intParam, maskEmail, maskName, maskPhone, csvStream, sortAnyColumn } from '../http';
-import { parseFilters, resolvePeriods, paymentPeriod, inList, andAll, isLeadDim, LEAD_DIMS, LIST_KEYS, icCourseIn, boughtBases, classPaid, classPopulation, classMatchKeep, foundationCond, type Filters, type Frag, type Period } from '../filters';
+import { parseFilters, resolvePeriods, paymentPeriod, inList, andAll, isLeadDim, LEAD_DIMS, LIST_KEYS, icCourseIn, boughtBases, classPaid, classPopulation, classMatchKeep, foundationCond, blendedCallCols, blendedCallJoins, type Filters, type Frag, type Period } from '../filters';
 import { FLAT_COLS } from './overview';
 
 /**
@@ -248,10 +248,10 @@ function leadQuery(sql: Sql, f: Filters, p: Period, q: Record<string, string>, p
            floor(EXTRACT(epoch FROM now() - pg.last_touch_any) / 86400)::int AS days_since_last_touch, pg.touch_points,
            (pg.payer_user_id IS NOT NULL) AS converted, pg.first_payment_date::text AS converted_at, pg.last_payment_date::text AS last_payment_date,
            pg.revenue::float8 AS revenue, pg.courses,
-           lc.calls, lc.first_call_at::text AS first_call_at, lc.last_call_at::text AS last_call_at, lc.last_reason AS last_call_reason,
+           ${blendedCallCols(sql)},
            pg.total_rows
     FROM (${inner}) pg
-    LEFT JOIN salesforce.lead_calls lc ON lc.lead_id = pg.lead_id
+    ${blendedCallJoins(sql, sql`pg.lead_id`)}
     ORDER BY pg.${sql(sortCol)} ${dir}, pg.lead_id`;
 }
 

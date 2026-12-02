@@ -77,7 +77,21 @@ export function LeadDrawer({ leadId, onClose }: { leadId: string; onClose: () =>
                 <div className="mb-1 text-[10px] text-ink-3">Every successful payment of the accounts on this number, app and Ujra. Converted / revenue count only app payment method 0 and Ujra (counted = yes); other methods are listed for the full history.</div>
                 <SimpleTable rows={d.payments} cols={['payment_date', 'method', 'counted', 'course', 'batch', 'amount', 'discount', 'refund_amount', 'total', 'batch_id', 'sales_person_id']} />
               </Section>
-              <Section title={d.call_summary ? `Calls (${fmtInt(Number(d.call_summary.calls))} since May 2026)` : 'Calls'}>
+              {/* (2026-12-02) the calls actually made (Callyzer, from 16 Oct 2026); the Salesforce log below keeps the reason and the comment */}
+              <Section title={d.callyzer ? `Calls made (Callyzer: ${fmtInt(Number(d.callyzer.calls))})` : 'Calls made (Callyzer)'}>
+                <div className="mb-1 text-[10px] text-ink-3">Callyzer = the Sales staff's phones, from 16 Oct 2026, matched by phone number. Before that, only the calls logged in Salesforce (below) exist.</div>
+                {d.callyzer ? (
+                  <div className="rounded-xl border border-line bg-surface-2 p-3">
+                    <dl className="grid grid-cols-2 gap-x-6 gap-y-3 md:grid-cols-4">
+                      <Fact k="Last call" v={fmtDateTime(d.callyzer.last_call as string)} />
+                      <Fact k="Last connected call" v={fmtDateTime(d.callyzer.last_conn as string)} />
+                      <Fact k="First call" v={fmtDateTime(d.callyzer.first_call as string)} />
+                      <Fact k="Calls" v={fmtInt(Number(d.callyzer.calls))} />
+                    </dl>
+                  </div>
+                ) : <div className="text-ink-3">No Sales call on this number in Callyzer</div>}
+              </Section>
+              <Section title={d.call_summary ? `Calls logged in Salesforce (${fmtInt(Number(d.call_summary.calls))} since May 2026)` : 'Calls logged in Salesforce'}>
                 {d.call_summary ? (
                   <div className="rounded-xl border border-line bg-surface-2 p-3">
                     <dl className="grid grid-cols-2 gap-x-6 gap-y-3 md:grid-cols-3">

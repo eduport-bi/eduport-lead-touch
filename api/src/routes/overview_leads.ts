@@ -4,7 +4,7 @@ import type { AppEnv, Role } from '../env';
 import { handle, intParam, maskEmail, maskName, maskPhone, csvStream, sortAnyColumn } from '../http';
 import { parseFilters, resolvePeriods, icCourseIn, type Filters, type Frag, type Period } from '../filters';
 import { flatWhere, FLAT_COLS, convCond, convAfterCond, convBeforeCond, tatBucket, activityBucket, activityDays, appOnlyQuick } from './overview';
-import { paymentPeriod } from '../filters';
+import { paymentPeriod, blendedCallCols, blendedCallJoins } from '../filters';
 
 /**
  * Drill-down for the Overview: the leads behind any KPI, bar, donut slice or table row.
@@ -222,11 +222,11 @@ function leadQuery(sql: Sql, f: Filters, periods: { current: Period }, q: Record
            x.sf_is_converted, x.sf_touch_count,
            ss.stage_since::text AS stage_since,
            (SELECT count(*)::int FROM analytics.mv_touch_flat t3 WHERE t3.lead_id = pg.lead_id AND t3.touch_at > ss.stage_since) AS touches_after_stage,
-           lc.calls, lc.first_call_at::text AS first_call_at, lc.last_call_at::text AS last_call_at, lc.last_reason AS last_call_reason,
+           ${blendedCallCols(sql)},
            fp.payments_in_range, fp.fee_received, fp.proposed_fee,
            pg.total_rows
     FROM pg
-    LEFT JOIN salesforce.lead_calls lc ON lc.lead_id = pg.lead_id
+    ${blendedCallJoins(sql, sql`pg.lead_id`)}
     JOIN LATERAL (SELECT analytics.stage_since(pg.lead_id, pg.lead_stage, pg.lead_created_date::timestamptz) AS stage_since) ss ON true
     JOIN salesforce.lead_master__c l ON l.id = pg.lead_id
     JOIN LATERAL (SELECT max(t2.touch_at) AS last_touch_any FROM analytics.mv_touch_flat t2 WHERE t2.lead_id = pg.lead_id) la ON true

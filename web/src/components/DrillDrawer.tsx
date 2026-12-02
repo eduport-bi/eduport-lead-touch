@@ -8,6 +8,14 @@ import { ErrorNote, Icon, Skeleton, useDebounce } from './ui';
 import { useExportGate } from '../lib/exportGate';
 import { useAuth, canDownload } from '../lib/auth';
 
+// (2026-12-02) where the lead lists' call columns come from (user, 2 Dec 2026)
+const CALL_TIP = {
+  calls: 'Sales calls in Callyzer from 16 Oct 2026, plus the calls logged in Salesforce before that.',
+  last: 'The last Sales call in Callyzer. With none, the last call logged in Salesforce before 16 Oct 2026.',
+  reason: 'From Salesforce: the reason the BDE logged on the last call.',
+};
+export const CALL_SOURCE_NOTE = 'Calls and Last call: Callyzer from 16 Oct 2026 (Sales calls, matched by phone number). Before that: the calls logged in Salesforce. Last call reason: Salesforce.';
+
 export type DrillMetric = 'leads' | 'touches' | 'converted' | 'first_touch' | 'last_touch' | 'stale_new' | 'stale_not_connected' | 'converted_first' | 'converted_before' | 'sf_converted' | 'stage_conv_unpaid' | 'paid_other_stage' | 'stage_react' | 'revised_new' | 'avg_alltime' | 'avg_window' | 'new_leads' | 'fee_paid';
 export interface Drill {
   metric: DrillMetric; title: string; subtitle?: string; dim?: string; value?: string;
@@ -56,9 +64,9 @@ const COLS: Col<Row>[] = [
   { key: 'days_since_last_touch', header: 'Days since last touch', align: 'right' },
   { key: 'stage_since', header: 'In stage since', render: (v) => fmtDateTime(v as string) },
   { key: 'touches_after_stage', header: 'Touches after stage', align: 'right' },
-  { key: 'calls', header: 'Calls', align: 'right' },
-  { key: 'last_call_at', header: 'Last call', render: (v) => fmtDateTime(v as string) },
-  { key: 'last_call_reason', header: 'Last call reason' },
+  { key: 'calls', header: 'Calls', align: 'right', tip: CALL_TIP.calls },
+  { key: 'last_call_at', header: 'Last call', render: (v) => fmtDateTime(v as string), tip: CALL_TIP.last },
+  { key: 'last_call_reason', header: 'Last call reason', tip: CALL_TIP.reason },
   { key: 'tab_converted', header: 'Converted', render: yesNo },
   { key: 'converted_at', header: 'First payment' },
   { key: 'last_payment_date', header: 'Last payment' },
@@ -89,8 +97,8 @@ export const FEE_COLS: Col<Row>[] = [
   { key: 'n_touches_all', header: 'Touches (all)', align: 'right' },
   { key: 'last_touch_point', header: 'Last valid touch' },
   { key: 'owner_name', header: 'Owner' },
-  { key: 'last_call_at', header: 'Last call', render: (v) => fmtDateTime(v as string) },
-  { key: 'last_call_reason', header: 'Last call reason' },
+  { key: 'last_call_at', header: 'Last call', render: (v) => fmtDateTime(v as string), tip: CALL_TIP.last },
+  { key: 'last_call_reason', header: 'Last call reason', tip: CALL_TIP.reason },
 ];
 
 /** columns of the New leads list (lead grain; touches and purchases are all-time) */
@@ -109,9 +117,9 @@ export const NEW_LEAD_COLS: Col<Row>[] = [
   { key: 'first_touch_any', header: 'First touch', render: (v) => fmtDateTime(v as string) },
   { key: 'last_touch_any', header: 'Last touch', render: (v) => fmtDateTime(v as string) },
   { key: 'days_since_last_touch', header: 'Days since last touch', align: 'right' },
-  { key: 'calls', header: 'Calls', align: 'right' },
-  { key: 'last_call_at', header: 'Last call', render: (v) => fmtDateTime(v as string) },
-  { key: 'last_call_reason', header: 'Last call reason' },
+  { key: 'calls', header: 'Calls', align: 'right', tip: CALL_TIP.calls },
+  { key: 'last_call_at', header: 'Last call', render: (v) => fmtDateTime(v as string), tip: CALL_TIP.last },
+  { key: 'last_call_reason', header: 'Last call reason', tip: CALL_TIP.reason },
   { key: 'converted_at', header: 'First payment' },
   { key: 'last_payment_date', header: 'Last payment' },
   { key: 'revenue', header: 'Revenue', render: (v) => fmtINR(v as number) },
@@ -165,6 +173,7 @@ export function DrillDrawer({ drill, onClose }: { drill: Drill; onClose: () => v
               {view === 'list' && d && <span className="text-xs text-ink-3">{fmtInt(d.total)} {noun}</span>}
             </div>
             <div className="text-[11px] text-ink-3">{drill.subtitle ?? METRIC_LABEL[drill.metric]} · {view === 'summary' ? 'click a value to see those leads' : 'click a row for the full lead record'}{d?.masked ? ' · phone and email are masked on this public site' : ''}</div>
+            {cols.some((c) => c.key === 'last_call_at') && <div className="text-[11px] text-ink-3">{CALL_SOURCE_NOTE}</div>}
           </div>
           <div className="flex items-center gap-1.5">
             {view === 'list' && <input className="input w-56" placeholder="Search name, phone, LM-id…" value={search} onChange={(e) => setSearch(e.target.value)} />}
