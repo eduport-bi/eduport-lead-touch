@@ -2,7 +2,7 @@ import { Hono } from 'hono';
 import { ZodError } from 'zod';
 import type { AppEnv, Env } from './env';
 import { authMiddleware, INTERNAL_HEADER, INTERNAL_ROLE_HEADER, INTERNAL_TOKEN } from './auth';
-import { forgetVersion, memStats } from './cache';
+import { dataVersion, forgetVersion, memStats } from './cache';
 import { getSql, withSql } from './db';
 import { presetRange, savedQueryToApi } from './saved_filter';
 import { meta } from './routes/meta';
@@ -116,7 +116,8 @@ export function warmUrls(): string[] {
   ];
   // Lead Call Analytics (2026-11-30): a cold Call-basis view takes ~30 s, so its default view (the default effort rule and the Sales team's
   // "a connect of 30 s+"), the Compare card's default pair (last month, this month) and the activity check are computed before anyone asks
-  const callsQ = (b: string, eff: string) => `/api/calls?${b}&cbasis=call&called=all&ctype=all&conv_on=connected&recent_days=7&${eff}&dim_by=touch_point&cmp_by=touch_point`;
+  // (2026-12-02) the Compare card asks only for its rows (part=compare): its own stored answer
+  const callsQ = (b: string, eff: string, part = '') => `/api/calls?${b}&cbasis=call&called=all&ctype=all&conv_on=connected&recent_days=7&${eff}&dim_by=touch_point&cmp_by=touch_point${part ? `&part=${part}` : ''}`;
   const todayIst = ymd(nowIst);
   const monthStart = `${todayIst.slice(0, 7)}-01`;
   const lastStart = ymd(new Date(Date.UTC(Number(todayIst.slice(0, 4)), Number(todayIst.slice(5, 7)) - 2, 1)));
@@ -124,8 +125,8 @@ export function warmUrls(): string[] {
   // trimmed 2026-12-02 (memory on the 1 GB database): the Sales team's rule only for the default dates; the Compare pair only for the page's
   // default rule (3 calls, any connect)
   urls.push(callsQ(base('created'), 'eff_calls=3&eff_conn=0'), callsQ(base('created'), 'eff_calls=off&eff_conn=30'),
-    callsQ(`from=${lastStart}&to=${lastEnd}&basis=created&compare=none&preset=custom`, 'eff_calls=3&eff_conn=0'),
-    callsQ(`from=${monthStart}&to=${todayIst}&basis=created&compare=none&preset=custom`, 'eff_calls=3&eff_conn=0'));
+    callsQ(`from=${lastStart}&to=${lastEnd}&basis=created&compare=none&preset=custom`, 'eff_calls=3&eff_conn=0', 'compare'),
+    callsQ(`from=${monthStart}&to=${todayIst}&basis=created&compare=none&preset=custom`, 'eff_calls=3&eff_conn=0', 'compare'));
   urls.push(`/api/calls/activity?${base('created')}&act_by=action`);
   // the other short presets (2026-11-28): an uncached view costs 5-12 s on the Micro database, and answers stay cached until the next
   // sync, so the first visitor of the day no longer pays for Yesterday / Last 7 / Last 90 days / This month / Last month. Last 30 days
@@ -174,10 +175,17 @@ export async function warmTargets(env: Env, ctx: FetchCtx): Promise<{ url: strin
 // 10-minute cron used to start new runs on top of it: 3-4 runs plus the visitors stalled the 1 GB Mumbai database twice on 2 Dec.
 // A run that dies leaves the key behind; it expires after WARM_LOCK_TTL (a cron invocation is stopped well before that).
 const WARM_LOCK_KEY = 'warm:running';
+// (2026-12-02) the data version the last finished run warmed: a timer run with nothing new writes nothing to KV (the lock alone was
+// ~290 of the free tier's 1,000 writes a day)
+const WARM_DONE_KEY = 'warm:done';
 const WARM_LOCK_TTL = 20 * 60;   // seconds
 export async function warmCache(env: Env, ctx: FetchCtx): Promise<{ url: string; status: number; cache: string; ms: number }[]> {
   const out: { url: string; status: number; cache: string; ms: number }[] = [];
+  let version: string | null = null;
   if (env.CACHE) {
+    version = await dataVersion(env, ctx ?? { waitUntil: () => undefined }).catch(() => null);
+    const done = await env.CACHE.get(WARM_DONE_KEY).catch(() => null);
+    if (version && done === version) { console.log('warm skipped: version', version, 'already warmed'); return out; }
     const since = await env.CACHE.get(WARM_LOCK_KEY).catch(() => null);
     if (since && Date.now() - Number(since) < WARM_LOCK_TTL * 1000) {
       console.log('warm skipped: another run started at', new Date(Number(since)).toISOString());
@@ -197,6 +205,8 @@ export async function warmCache(env: Env, ctx: FetchCtx): Promise<{ url: string;
       out.push({ url, status: 0, cache: e instanceof Error ? e.message.slice(0, 120) : String(e), ms: Date.now() - t0 });
     }
   }
+    // marked done only when every view answered: a run cut short (database down, request limit) is tried again on the next timer run
+    if (env.CACHE && version && out.length && out.every((r) => r.status === 200)) await env.CACHE.put(WARM_DONE_KEY, version, { expirationTtl: 7 * 86400 }).catch(() => {});
   } finally {
     if (env.CACHE) await env.CACHE.delete(WARM_LOCK_KEY).catch(() => {});
   }

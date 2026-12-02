@@ -25,7 +25,6 @@ const MEM_MAX_BYTES = 24 * 1024 * 1024;          // the isolate has 128 MB in to
 // so after a sync a request gets that answer at once (marked stale) while the page asks for the fresh one in the background (http.ts).
 // Kept 3 days so the overnight sync never meets an empty entry.
 export const KV_TTL_VERSIONED = 3 * 86400;
-const KV_VERSION_TTL = 120;
 
 // ---------------------------------------------------------------- data version
 let versionMem: { v: string; at: number } | null = null;
@@ -38,13 +37,10 @@ async function readVersionFromDb(env: Env, ctx: Ctx): Promise<string> {
   return rows[0]?.v ?? 'none';
 }
 
+// (2026-12-02) straight from the database (two indexed max() lookups, ~1 ms). It used to be shared through a KV key that was rewritten
+// every 2 minutes, up to ~700 of the free tier's 1,000 KV writes a day; each isolate still keeps it in memory for a minute (dataVersion).
 async function fetchVersion(env: Env, ctx: Ctx): Promise<string> {
-  // another isolate may have looked it up a moment ago
-  const kv = await env.CACHE?.get('version', { cacheTtl: 60 }).catch(() => null);
-  if (kv) return kv;
-  const v = await readVersionFromDb(env, ctx);
-  if (env.CACHE) ctx.waitUntil(env.CACHE.put('version', v, { expirationTtl: KV_VERSION_TTL }).catch(() => undefined));
-  return v;
+  return readVersionFromDb(env, ctx);
 }
 
 /** Current data version; stale-while-revalidate so a request rarely waits for the lookup. */
