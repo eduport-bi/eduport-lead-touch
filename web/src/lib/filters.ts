@@ -58,6 +58,8 @@ export interface FilterState {
   classOn: 'lead' | 'bought';
   /** drop buyers whose purchased class differs from their lead class (all pages except Converted), 2026-11-25 */
   classMatch: boolean;
+  /** "Show Foundation leads": only leads with "foundation" in a lead touch (2026-12-02) */
+  foundation: boolean;
   lists: Partial<Record<ListDim, string[]>>;
   flags: Partial<Record<'hot' | 'supreme_hot' | 'relogged' | 'repeat' | 'pre_existing', '1' | '0'>>;
 }
@@ -101,6 +103,7 @@ function parse(sp: URLSearchParams): FilterState {
     pay: sp.get('pay') === '1', pfrom: sp.get('pfrom') ?? (preset === 'custom' ? sp.get('from') ?? df : df), pto: sp.get('pto') ?? (preset === 'custom' ? sp.get('to') ?? dt : dt),
     converted: sp.get('converted') === '1', dups: sp.get('dups') === '1',
     paid: paid === 'paid' || paid === 'organic' ? paid : undefined, lists, flags, classOn: sp.get('class_on') === 'bought' ? 'bought' : 'lead', classMatch: sp.get('class_match') === '1',
+    foundation: sp.get('foundation') === '1',
   };
 }
 
@@ -116,6 +119,7 @@ function serialize(f: FilterState): URLSearchParams {
   if (f.paid) sp.set('paid', f.paid);
   if (f.classOn === 'bought') sp.set('class_on', 'bought');
   if (f.classMatch) sp.set('class_match', '1');
+  if (f.foundation) sp.set('foundation', '1');
   for (const [k, v] of Object.entries(f.lists)) if (v?.length) sp.set(k, v.map(encodeListValue).join(','));
   for (const [k, v] of Object.entries(f.flags)) if (v) sp.set(k, v);
   return sp;
@@ -131,6 +135,7 @@ export function toApiParams(f: FilterState): Record<string, string> {
   // sent only when it changes something (a Class is picked), so every other request keeps its cache key
   if (f.classOn === 'bought' && f.lists.class_group?.length) o.class_on = 'bought';
   if (f.classMatch) o.class_match = '1';
+  if (f.foundation) o.foundation = '1';
   for (const [k, v] of Object.entries(f.lists)) if (v?.length) o[k] = v.map(encodeListValue).join(',');
   for (const [k, v] of Object.entries(f.flags)) if (v) o[k] = v;
   return o;
@@ -164,7 +169,7 @@ function useCommittedFilters() {
     const nxt = cur.includes(value) ? cur.filter((v) => v !== value) : [...cur, value];
     return { ...p, lists: { ...p.lists, [dim]: nxt.length ? nxt : undefined } };
   }), [set]);
-  const clearAll = useCallback(() => set((p) => ({ ...p, lists: {}, flags: {}, paid: undefined, converted: false, pay: false, classMatch: false })), [set]);
+  const clearAll = useCallback(() => set((p) => ({ ...p, lists: {}, flags: {}, paid: undefined, converted: false, pay: false, classMatch: false, foundation: false })), [set]);
   /** the filter bar as a query string (what a named view stores), and applying one (a named view, 2026-11-26) */
   const currentQuery = serialize(f).toString();
   const applyQuery = useCallback((q: string) => setSp(new URLSearchParams(q), { replace: false }), [setSp]);
@@ -174,7 +179,7 @@ function useCommittedFilters() {
   return { f, set, setList, toggleValue, clearAll, params, activeCount, currentQuery, applyQuery };
 }
 
-const countActive = (f: FilterState) => Object.values(f.lists).filter((v) => v?.length).length + Object.values(f.flags).filter(Boolean).length + (f.paid ? 1 : 0) + (f.converted ? 1 : 0) + (f.pay ? 1 : 0) + (f.classMatch ? 1 : 0);
+const countActive = (f: FilterState) => Object.values(f.lists).filter((v) => v?.length).length + Object.values(f.flags).filter(Boolean).length + (f.paid ? 1 : 0) + (f.converted ? 1 : 0) + (f.pay ? 1 : 0) + (f.classMatch ? 1 : 0) + (f.foundation ? 1 : 0);
 
 // ---------------------------------------------------------------- Apply button (user, 2026-12-02)
 // Every click in the filter pane used to recalculate the whole tab at once (3 classes ticked = 3 calculations of 8-30 s). Inside the pane,
@@ -202,7 +207,7 @@ export function useFilters(): FiltersApi {
 function countChanges(a: FilterState, b: FilterState): number {
   let n = 0;
   if (a.from !== b.from || a.to !== b.to || a.preset !== b.preset) n++;
-  for (const k of ['basis', 'compare', 'converted', 'dups', 'paid', 'classOn', 'classMatch'] as const) if (a[k] !== b[k]) n++;
+  for (const k of ['basis', 'compare', 'converted', 'dups', 'paid', 'classOn', 'classMatch', 'foundation'] as const) if (a[k] !== b[k]) n++;
   if (a.pay !== b.pay || (b.pay && (a.pfrom !== b.pfrom || a.pto !== b.pto))) n++;
   const same = (x?: string[], y?: string[]) => JSON.stringify((x ?? []).slice().sort()) === JSON.stringify((y ?? []).slice().sort());
   for (const k of new Set([...Object.keys(a.lists), ...Object.keys(b.lists)])) if (!same(a.lists[k as ListDim], b.lists[k as ListDim])) n++;
@@ -222,7 +227,7 @@ export function useFilterDraft(): FilterDraftApi {
     const cur = p.lists[dim] ?? []; const nxt = cur.includes(value) ? cur.filter((v) => v !== value) : [...cur, value];
     return { ...p, lists: { ...p.lists, [dim]: nxt.length ? nxt : undefined } };
   }), [set]);
-  const clearAll = useCallback(() => set((p) => ({ ...p, lists: {}, flags: {}, paid: undefined, converted: false, pay: false, classMatch: false })), [set]);
+  const clearAll = useCallback(() => set((p) => ({ ...p, lists: {}, flags: {}, paid: undefined, converted: false, pay: false, classMatch: false, foundation: false })), [set]);
   const f = draft ?? cf;
   const pending = draft ? countChanges(cf, draft) : 0;
   const apply = useCallback(() => { if (draft && countChanges(cf, draft)) c.set(draft); setDraft(null); }, [draft, cf, c]);

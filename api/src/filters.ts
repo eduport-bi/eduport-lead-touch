@@ -112,6 +112,7 @@ export const FilterSchema = z.object({
   paid_touch: z.enum(['paid', 'organic']).optional(),
   hot: flag, supreme_hot: flag, relogged: flag, repeat: flag, pre_existing: flag,
   class_on: z.enum(['lead', 'bought']).optional(),   // what a picked Class means: the Salesforce lead class (default) or a class paid for
+  foundation: flag,                  // 1 = "Show Foundation leads": only leads with "foundation" in a lead touch (analytics.mv_foundation_lead, sql/066), 2026-12-02
   class_match: flag,                  // 1 = drop buyers whose purchased class differs from their lead class (classMatch below), 2026-11-25
   purchased_grade: list,              // Converted page only: its Class filter = core grade titles of the batch bought (routes/converted.ts withGrade)
   ...listShape,
@@ -263,6 +264,11 @@ export function classMatchKeep(sql: Sql, leadRef: Frag, leadClass: Frag): Frag {
     AND NOT EXISTS (SELECT 1 FROM analytics.mv_lead_class_pay cp WHERE cp.lead_id = ${leadRef} AND ${sameClass(sql, leadClass, sql`cp.purchased_class`)}))`;
 }
 
+/** "Show Foundation leads" (foundation=1): the lead has "foundation" in any field of any of its lead touches (built nightly, sql/066) */
+export function foundationCond(sql: Sql, leadRef: Frag): Frag {
+  return sql`${leadRef} IN (SELECT fl.lead_id FROM analytics.mv_foundation_lead fl)`;
+}
+
 export interface BuildOpts {
   /** ignore the date window (Lead explorer lists every lead) */
   noPeriod?: boolean; skip?: string; }
@@ -279,6 +285,7 @@ export function leadWhere(sql: Sql, f: Filters, p: Period, opts: BuildOpts = {})
   }
 
   if (f.class_match === '1') c.push(classMatchKeep(sql, sql`l.lead_id`, sql`l.class_group`));
+  if (f.foundation === '1') c.push(foundationCond(sql, sql`l.lead_id`));
   if (f.converted === '1') c.push(sql`l.converted = true`);
   if (f.converted === '0') c.push(sql`l.converted = false`);
   if (f.paid && opts.skip !== 'paid') c.push(boolCond(sql, 'l', 'is_paid_lead', f.paid === 'paid'));
