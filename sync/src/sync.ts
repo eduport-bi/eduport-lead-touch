@@ -664,7 +664,7 @@ async function cleanup(): Promise<void> {
 
 // ---------------------------------------------------------------- refresh
 async function refreshViews(): Promise<void> {
-  console.log('[refresh] analytics.refresh_all()');
+  console.log(`[refresh] analytics.refresh_all(${NIGHTLY ? 'full' : 'daytime: BDE checks for the last 7 days'})`);
   const t0 = Date.now();
   // Supabase applies a per-role statement timeout; the refresh can legitimately take minutes.
   // Web sessions that died mid-transaction keep locks on the views; they are never legitimately older than a few minutes.
@@ -675,7 +675,8 @@ async function refreshViews(): Promise<void> {
   const rows = await sql.begin(async (tx) => {
     await tx`SET LOCAL statement_timeout = 0`;
     await tx`SET LOCAL lock_timeout = '2min'`;
-    return tx<{ view_name: string; row_count: number; seconds: number }[]>`SELECT * FROM analytics.refresh_all()`;
+    // (2026-12-02, sql/071) the 06:00 run rebuilds every BDE check; a daytime sync only the last 7 days
+    return tx<{ view_name: string; row_count: number; seconds: number }[]>`SELECT * FROM analytics.refresh_all(${NIGHTLY})`;
   });
   for (const r of rows) console.log(`[refresh] ${r.view_name}: ${r.row_count} rows in ${r.seconds}s`);
   // Date order (sql/057, 2026-11-28): the two views the dashboard reads most are kept in date order so a date window reads only its own
