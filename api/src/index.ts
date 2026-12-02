@@ -167,8 +167,22 @@ export async function warmTargets(env: Env, ctx: FetchCtx): Promise<{ url: strin
   const seen = new Set<string>();
   return out.filter((t) => { const k = `${t.role} ${t.url}`; if (seen.has(k)) return false; seen.add(k); return true; });
 }
+// Refresh guard (2026-12-02): one warm run at a time. After a sync every view is a fresh calculation, a run takes 20-40 min, and the
+// 10-minute cron used to start new runs on top of it: 3-4 runs plus the visitors stalled the 1 GB Mumbai database twice on 2 Dec.
+// A run that dies leaves the key behind; it expires after WARM_LOCK_TTL (a cron invocation is stopped well before that).
+const WARM_LOCK_KEY = 'warm:running';
+const WARM_LOCK_TTL = 20 * 60;   // seconds
 export async function warmCache(env: Env, ctx: FetchCtx): Promise<{ url: string; status: number; cache: string; ms: number }[]> {
   const out: { url: string; status: number; cache: string; ms: number }[] = [];
+  if (env.CACHE) {
+    const since = await env.CACHE.get(WARM_LOCK_KEY).catch(() => null);
+    if (since && Date.now() - Number(since) < WARM_LOCK_TTL * 1000) {
+      console.log('warm skipped: another run started at', new Date(Number(since)).toISOString());
+      return out;
+    }
+    await env.CACHE.put(WARM_LOCK_KEY, String(Date.now()), { expirationTtl: WARM_LOCK_TTL }).catch(() => {});
+  }
+  try {
   for (const { url, role } of await warmTargets(env, ctx)) {
     const t0 = Date.now();
     try {
@@ -179,6 +193,9 @@ export async function warmCache(env: Env, ctx: FetchCtx): Promise<{ url: string;
     } catch (e) {
       out.push({ url, status: 0, cache: e instanceof Error ? e.message.slice(0, 120) : String(e), ms: Date.now() - t0 });
     }
+  }
+  } finally {
+    if (env.CACHE) await env.CACHE.delete(WARM_LOCK_KEY).catch(() => {});
   }
   return out;
 }
