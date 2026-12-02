@@ -3,7 +3,7 @@ import type { Sql } from 'postgres';
 import type { AppEnv } from '../env';
 import type { Role } from '../env';
 import { handle, pct, intParam, csvStream, maskName, maskPhone } from '../http';
-import { paymentPeriod, todayIST, parseFilters, resolvePeriods, type Filters, type Periods, type Frag } from '../filters';
+import { paymentPeriod, todayIST, parseFilters, resolvePeriods, LIST_KEYS, type Filters, type Periods, type Frag } from '../filters';
 import { newLeadWhere } from './new_leads';
 import { appQuickTouch } from './overview';
 
@@ -117,14 +117,24 @@ async function runCalls(sql: Sql, f: Filters, periods: Periods, q: Record<string
     const windowEnd = callBasis ? toTs : sql`now()`;
 
     // the leads and the moment each came in
-    const leadSet = callBasis
+    // no lead filter at all (newLeadWhere adds only is_duplicate = false): the latest lead per number comes from the nightly lookup
+    // (analytics.mv_phone_latest_lead, sql/067, 2026-12-02); with any filter the latest lead AMONG THE FILTERED ones is still found live
+    const plainLeads = f.dups !== '1' && !f.paid && !f.repeat && f.class_match !== '1' && f.foundation !== '1' && !f.converted && !f.pre_existing && !f.paid_touch
+      && LIST_KEYS.every((k) => !(f[k] as string[] | undefined)?.length);
+    const fcSql = sql`SELECT c.number_last10 AS phone_key, min(c.started_at) AS first_call FROM callyzer.calls c
+              WHERE c.started_at >= ${fromTs} AND c.started_at < ${toTs} AND c.employee_code IN (SELECT e.employee_code FROM callyzer.employees e WHERE e.department = 'Sales') GROUP BY 1`;
+    const leadSet = callBasis && plainLeads
+      ? sql`
+        SELECT l.lead_id, l.phone_key, l.lead_source, l.class_raw, l.class_group, l.owner_id, l.owner_name, l.lead_stage, fc.first_call AS came_in
+        FROM (${fcSql}) fc JOIN analytics.mv_phone_latest_lead l ON l.phone_key = fc.phone_key`
+      : callBasis
       ? sql`
         SELECT DISTINCT ON (l.phone_key) l.lead_id, l.phone_key, l.lead_source, l.class_raw, l.class_group, l.owner_id, l.owner_name, l.lead_stage, fc.first_call AS came_in
         FROM (SELECT c.number_last10 AS phone_key, min(c.started_at) AS first_call FROM callyzer.calls c
               WHERE c.started_at >= ${fromTs} AND c.started_at < ${toTs} AND c.employee_code IN (SELECT e.employee_code FROM callyzer.employees e WHERE e.department = 'Sales') GROUP BY 1) fc
         JOIN analytics.mv_lead_lite l ON l.phone_key = fc.phone_key AND l.phone_valid
         WHERE ${newLeadWhere(sql, f, null)}
-        ORDER BY l.phone_key, l.created_at DESC`
+        ORDER BY l.phone_key, l.created_at DESC, l.lead_id DESC`
       : sql`
         SELECT l.lead_id, CASE WHEN l.phone_valid THEN l.phone_key END AS phone_key, l.lead_source, l.class_raw, l.class_group, l.owner_id, l.owner_name, l.lead_stage,
                ${touch
@@ -235,10 +245,20 @@ async function runCalls(sql: Sql, f: Filters, periods: Periods, q: Record<string
     // the credited touch is costly (every touch of every lead): it moves before the page's leads only when a page pick needs it
     const focusFt = focus.some(([d]) => touchy(d));
     const ftSrc = focusFt ? sql`p0` : sql`p`;
-    const ftCtes = sql`
+    // Created / Call basis: the credited touch does not depend on the dates, so it comes from the nightly table (analytics.mv_lead_credit_touch,
+    // sql/067, 2026-12-02); only the Touch basis (touches inside the dates) still works it out per view
+    const ftCtes = !(touch && !callBasis) ? sql`
+      ft AS MATERIALIZED (
+        SELECT p.lead_id,
+               CASE WHEN p.converted THEN m.pay_tp ELSE m.any_tp END AS touch_point,
+               CASE WHEN p.converted THEN m.pay_medium ELSE m.any_medium END AS medium,
+               CASE WHEN p.converted THEN m.pay_campaign ELSE m.any_campaign END AS campaign,
+               NULL::text AS fallback
+        FROM ${ftSrc} p LEFT JOIN analytics.mv_lead_credit_touch m ON m.lead_id = p.lead_id),
+` : sql`
       -- Credit touch (user, 2026-11-30; was the first touch): the lead's LAST touch in the selection (Created / Call basis: any touch; Touch basis:
       -- in the dates), for a converted lead the last one up to its payment day. An Eduport App touch gets no credit when it came less than 30
-      -- minutes before the payment (the Overview rule) or when a Sales call reached the lead in the 5 days BEFORE the install (the call, not
+      -- minutes before the payment (the Overview rule) or when an outgoing Sales call got through to the lead in the 5 days BEFORE (sql/068: outgoing + connected only) the install (the call, not
       -- the app, brought the lead); the touch before it gets the credit. When it was the only touch, the lead is '(no touch)'.
       ftc AS MATERIALIZED (
         SELECT t.lead_id, t.touch_point, t.medium, t.campaign, t.touch_at, t.touch_id,
@@ -259,30 +279,33 @@ async function runCalls(sql: Sql, f: Filters, periods: Periods, q: Record<string
         WHERE ${calledCond} AND ${focusCond}),
 `;
     const mainQ = sql<Record<string, unknown>[]>`
-      WITH l AS MATERIALIZED (${leadSet}),
+      -- (2026-12-02) the lead's first payment rides on the lead step: a separate pa CTE joined back twice made the planner expect 20 million
+      -- leads (130k in fact) and pick disk-heavy sorts for every card
+      WITH l AS MATERIALIZED (SELECT l0.*, (SELECT pp.first_pay FROM analytics.mv_phone_pay pp WHERE pp.phone_key = l0.phone_key ${payCond}) AS first_pay FROM (${leadSet}) l0),
       c AS MATERIALIZED (
-        SELECT l.lead_id, l.phone_key, l.came_in, c.call_id, c.started_at, c.duration_sec, c.call_type, c.is_connected, c.employee_code,
-               row_number() OVER (PARTITION BY l.lead_id ORDER BY c.started_at, c.call_id) AS n
+        SELECT l.lead_id, l.phone_key, l.came_in, l.first_pay, c.call_id, c.started_at, c.duration_sec, c.call_type, c.is_connected, c.employee_code
         FROM l JOIN callyzer.calls c ON c.number_last10 = l.phone_key AND ${callCond}
         WHERE l.phone_key IS NOT NULL),
-      pa AS MATERIALIZED (SELECT l.lead_id, (SELECT pp.first_pay FROM analytics.mv_phone_pay pp WHERE pp.phone_key = l.phone_key ${payCond}) AS first_pay FROM l),
+      -- (2026-12-02) each lead's first connected call; its place among the lead's calls is counted below (was a row_number over every call: a
+      -- sort of ~410k calls, ~4 s)
+      fcc AS MATERIALIZED (SELECT DISTINCT ON (c.lead_id) c.lead_id, c.started_at AS fc_at, c.call_id AS fc_id FROM c WHERE c.is_connected ORDER BY c.lead_id, c.started_at, c.call_id),
       -- each lead's calls added up first, then ONE hash join to the leads (a nested loop of leads x calls took > 80 s)
       ca AS MATERIALIZED (
         SELECT c.lead_id, count(*)::int AS calls, count(c.lead_id) FILTER (WHERE c.is_connected)::int AS conn,
                count(c.lead_id) FILTER (WHERE c.is_connected)::int AS conn_calls,
                count(c.lead_id) FILTER (WHERE c.is_connected AND c.duration_sec >= ${effConn ?? 0})::int AS conn_eff,
                COALESCE(sum(c.duration_sec), 0)::bigint AS talk, max(c.duration_sec) AS longest,
-               min(c.started_at) AS first_call, min(c.n) FILTER (WHERE c.is_connected) AS first_conn_n,
+               min(c.started_at) AS first_call, NULLIF(count(*) FILTER (WHERE (c.started_at, c.call_id) <= (fcc.fc_at, fcc.fc_id)), 0)::int AS first_conn_n,
                count(c.lead_id) FILTER (WHERE c.call_type IN ('MISSED', 'REJECTED', 'BLOCKED'))::int AS missed,   -- rejected / blocked = missed (user, 2026-11-30)
                count(c.lead_id) FILTER (WHERE c.call_type = 'OUTGOING')::int AS out_calls,
                count(c.lead_id) FILTER (WHERE c.call_type = 'OUTGOING' AND c.is_connected)::int AS out_conn,
-               count(c.lead_id) FILTER (WHERE pa.first_pay IS NOT NULL AND c.started_at < ((pa.first_pay + 1)::timestamp AT TIME ZONE 'Asia/Kolkata'))::int AS calls_before_pay,
-               COALESCE(sum(c.duration_sec) FILTER (WHERE pa.first_pay IS NOT NULL AND c.started_at < ((pa.first_pay + 1)::timestamp AT TIME ZONE 'Asia/Kolkata')), 0)::bigint AS talk_before_pay,
+               count(c.lead_id) FILTER (WHERE c.first_pay IS NOT NULL AND c.started_at < ((c.first_pay + 1)::timestamp AT TIME ZONE 'Asia/Kolkata'))::int AS calls_before_pay,
+               COALESCE(sum(c.duration_sec) FILTER (WHERE c.first_pay IS NOT NULL AND c.started_at < ((c.first_pay + 1)::timestamp AT TIME ZONE 'Asia/Kolkata')), 0)::bigint AS talk_before_pay,
                -- connected calls up to the payment day: what the conversion rule needs (user, 2026-11-30; a connect AFTER paying did not bring the sale)
-               count(c.lead_id) FILTER (WHERE c.is_connected AND pa.first_pay IS NOT NULL AND c.started_at < ((pa.first_pay + 1)::timestamp AT TIME ZONE 'Asia/Kolkata'))::int AS conn_before_pay,
+               count(c.lead_id) FILTER (WHERE c.is_connected AND c.first_pay IS NOT NULL AND c.started_at < ((c.first_pay + 1)::timestamp AT TIME ZONE 'Asia/Kolkata'))::int AS conn_before_pay,
                count(c.lead_id) FILTER (WHERE c.call_type <> 'OUTGOING')::int AS in_calls,
                count(c.lead_id) FILTER (WHERE c.call_type <> 'OUTGOING' AND c.is_connected)::int AS in_conn,
-               max(c.started_at) FILTER (WHERE pa.first_pay IS NOT NULL AND c.started_at < ((pa.first_pay + 1)::timestamp AT TIME ZONE 'Asia/Kolkata')) AS last_before_pay,
+               max(c.started_at) FILTER (WHERE c.first_pay IS NOT NULL AND c.started_at < ((c.first_pay + 1)::timestamp AT TIME ZONE 'Asia/Kolkata')) AS last_before_pay,
                -- talk window (#11 #12): the counted calls up to the payment day (paid) or the end of the dates, the last N days of that when chosen
                COALESCE(sum(c.duration_sec) FILTER (WHERE c.started_at < we.t ${talkDays ? sql`AND c.started_at >= we.t - make_interval(days => ${talkDays})` : sql``}), 0)::bigint AS talk_win,
                count(c.lead_id) FILTER (WHERE c.started_at < we.t ${talkDays ? sql`AND c.started_at >= we.t - make_interval(days => ${talkDays})` : sql``})::int AS n_win,
@@ -291,30 +314,40 @@ async function runCalls(sql: Sql, f: Filters, periods: Periods, q: Record<string
                COALESCE(sum(c.duration_sec) FILTER (WHERE c.started_at < we.t), 0)::bigint AS talk_conv,
                count(c.lead_id) FILTER (WHERE c.is_connected AND c.started_at < we.t)::int AS conn_conv,
                count(c.lead_id) FILTER (WHERE c.is_connected AND c.started_at < we.t ${talkDays ? sql`AND c.started_at >= we.t - make_interval(days => ${talkDays})` : sql``})::int AS conn_win
-        FROM c LEFT JOIN pa ON pa.lead_id = c.lead_id
-        CROSS JOIN LATERAL (SELECT CASE WHEN (pa.first_pay IS NOT NULL AND pa.first_pay >= (c.came_in AT TIME ZONE 'Asia/Kolkata')::date) THEN ((pa.first_pay + 1)::timestamp AT TIME ZONE 'Asia/Kolkata') ELSE ${windowEnd} END AS t) we
+        FROM c LEFT JOIN fcc ON fcc.lead_id = c.lead_id
+        CROSS JOIN LATERAL (SELECT CASE WHEN (c.first_pay IS NOT NULL AND c.first_pay >= (c.came_in AT TIME ZONE 'Asia/Kolkata')::date) THEN ((c.first_pay + 1)::timestamp AT TIME ZONE 'Asia/Kolkata') ELSE ${windowEnd} END AS t) we
         GROUP BY c.lead_id),
       -- every Sales call to these numbers, any date: the first and last connected call and the last outgoing call (callbacks, #5 #7 #13)
-      -- every Sales call to these numbers, any date: the first and last connected call and the last outgoing call (callbacks, #5 #7 #13)
+      -- (2026-12-02) the nightly history (analytics.mv_phone_call_hist, sql/067) plus the calls made after it was built: the same answer
+      -- without reading every Sales call to these numbers on each view
       lc AS MATERIALIZED (
-        SELECT c7.number_last10 AS phone_key, min(c7.started_at) FILTER (WHERE c7.is_connected) AS first_conn, max(c7.started_at) FILTER (WHERE c7.is_connected) AS last_conn,
-               max(c7.started_at) FILTER (WHERE c7.call_type = 'OUTGOING') AS last_out
-        FROM callyzer.calls c7 WHERE c7.number_last10 IN (SELECT l.phone_key FROM l WHERE l.phone_key IS NOT NULL) AND c7.employee_code IN (SELECT e.employee_code FROM callyzer.employees e WHERE e.department = 'Sales')
+        SELECT x.phone_key, min(x.first_conn) AS first_conn, max(x.last_conn) AS last_conn, max(x.last_out) AS last_out
+        FROM (
+          SELECT h.phone_key, h.first_conn, h.last_conn, h.last_out FROM analytics.mv_phone_call_hist h
+          WHERE h.phone_key IN (SELECT l.phone_key FROM l WHERE l.phone_key IS NOT NULL)
+          UNION ALL
+          SELECT c7.number_last10, min(c7.started_at) FILTER (WHERE c7.is_connected), max(c7.started_at) FILTER (WHERE c7.is_connected),
+                 max(c7.started_at) FILTER (WHERE c7.call_type = 'OUTGOING')
+          FROM callyzer.calls c7
+          WHERE c7.started_at > COALESCE((SELECT u.upto FROM analytics.mv_phone_call_hist_upto u), '-infinity'::timestamptz)
+            AND c7.number_last10 IN (SELECT l.phone_key FROM l WHERE l.phone_key IS NOT NULL)
+            AND c7.employee_code IN (SELECT e.employee_code FROM callyzer.employees e WHERE e.department = 'Sales')
+          GROUP BY 1) x
         GROUP BY 1),
       p0 AS MATERIALIZED (
         SELECT l.lead_id, l.phone_key, l.lead_source, l.class_raw, l.class_group, l.owner_id, l.owner_name, l.lead_stage, l.came_in,
                ${effRule} AS effort,
                COALESCE(ca.calls, 0) AS calls, COALESCE(ca.conn, 0) AS conn, COALESCE(ca.conn_calls, 0) AS conn_calls, COALESCE(ca.talk_conv, 0) AS talk, COALESCE(ca.conn_conv, 0) AS conn_conv, ca.longest,
                ca.first_call, ca.first_conn_n, COALESCE(ca.missed, 0) AS missed, COALESCE(ca.out_calls, 0) AS out_calls, COALESCE(ca.out_conn, 0) AS out_conn,
-               (pa.first_pay IS NOT NULL AND pa.first_pay >= (l.came_in AT TIME ZONE 'Asia/Kolkata')::date) AS paid,
+               (l.first_pay IS NOT NULL AND l.first_pay >= (l.came_in AT TIME ZONE 'Asia/Kolkata')::date) AS paid,
                -- #6: converted = paid, and (by default) reached on a connected call
-               (pa.first_pay IS NOT NULL AND pa.first_pay >= (l.came_in AT TIME ZONE 'Asia/Kolkata')::date ${convConnected ? sql`AND COALESCE(ca.conn, 0) > 0` : sql``}) AS converted,
+               (l.first_pay IS NOT NULL AND l.first_pay >= (l.came_in AT TIME ZONE 'Asia/Kolkata')::date ${convConnected ? sql`AND COALESCE(ca.conn, 0) > 0` : sql``}) AS converted,
                COALESCE(ca.in_calls, 0) AS in_calls, COALESCE(ca.in_conn, 0) AS in_conn, ca.last_before_pay, COALESCE(ca.talk_win, 0) AS talk_win, COALESCE(ca.n_win, 0) AS n_win, COALESCE(ca.conn_win, 0) AS conn_win,
                -- #5 never reached: called, no call connected, and no connected Sales call after it either (no callback that got through)
                (COALESCE(ca.calls, 0) > 0 AND COALESCE(ca.conn, 0) = 0 AND (lc.last_conn IS NULL OR lc.last_conn < ca.first_call)) AS never_reached,
                (lc.first_conn IS NOT NULL AND lc.first_conn < l.came_in) AS connected_before, lc.last_conn,
-               COALESCE(ca.calls_before_pay, 0) AS calls_before_pay, COALESCE(ca.conn_before_pay, 0) AS conn_before_pay, COALESCE(ca.talk_before_pay, 0) AS talk_before_pay, pa.first_pay
-        FROM l LEFT JOIN ca ON ca.lead_id = l.lead_id LEFT JOIN pa ON pa.lead_id = l.lead_id LEFT JOIN lc ON lc.phone_key = l.phone_key),
+               COALESCE(ca.calls_before_pay, 0) AS calls_before_pay, COALESCE(ca.conn_before_pay, 0) AS conn_before_pay, COALESCE(ca.talk_before_pay, 0) AS talk_before_pay, l.first_pay
+        FROM l LEFT JOIN ca ON ca.lead_id = l.lead_id LEFT JOIN lc ON lc.phone_key = l.phone_key),
       ${focusFt ? sql`${ftCtes}${pCte}` : sql`${pCte}${ftCtes}`}
       pc AS MATERIALIZED (SELECT c.* FROM c WHERE c.lead_id IN (SELECT p.lead_id FROM p)),
       -- Talk time (user, 2026-11-30): the SAME calls as the rest of the page (the filters, the basis), for a converted lead only up to its
@@ -324,7 +357,7 @@ async function runCalls(sql: Sql, f: Filters, periods: Periods, q: Record<string
       tk AS (SELECT p.lead_id FROM p)
       ${drillSel ?? sql`SELECT
         (SELECT row_to_json(x) FROM (SELECT ${measures(sql, convConnected)}, count(*) FILTER (WHERE p.phone_key IS NULL)::int AS no_phone,
-                                           (SELECT count(DISTINCT pc.employee_code) FROM pc)::int AS callers FROM p) x) AS kpis,
+                                           (SELECT count(*) FROM (SELECT DISTINCT pc.employee_code FROM pc) z)::int AS callers FROM p) x) AS kpis,
         (SELECT COALESCE(json_agg(x), '[]') FROM (
            SELECT ${K.reasons} AS key, count(*)::int AS value,
                   round(avg(p.calls)::numeric, 1)::float8 AS avg_calls
@@ -357,11 +390,16 @@ async function runCalls(sql: Sql, f: Filters, periods: Periods, q: Record<string
         (SELECT COALESCE(json_agg(x), '[]') FROM (
            -- only what was never put right (user, 2026-11-30): an unanswered outgoing call with no connected call after it; a missed / rejected
            -- call from the lead with no outgoing call after it (the called-back ones are in Missed calls from leads)
+           -- (2026-12-02) counted per lead first (one row per called lead), then grouped by the credited touch: was every call joined to it (4 s)
            SELECT ${dimExpr(TP)} AS key,
-                  count(DISTINCT pc.lead_id) FILTER (WHERE p.never_reached)::int AS never_reached,
-                  count(*) FILTER (WHERE pc.call_type = 'OUTGOING' AND NOT pc.is_connected AND (lc.last_conn IS NULL OR lc.last_conn < pc.started_at))::int AS not_answered,
-                  count(*) FILTER (WHERE pc.call_type IN ('MISSED', 'REJECTED', 'BLOCKED') AND (lc.last_out IS NULL OR lc.last_out < pc.started_at))::int AS missed
-           FROM pc JOIN p ON p.lead_id = pc.lead_id LEFT JOIN ft ON ft.lead_id = pc.lead_id LEFT JOIN lc ON lc.phone_key = pc.phone_key GROUP BY 1) x) AS unanswered,
+                  count(*) FILTER (WHERE p.never_reached)::int AS never_reached,
+                  COALESCE(sum(u.na), 0)::int AS not_answered,
+                  COALESCE(sum(u.ms), 0)::int AS missed
+           FROM (SELECT pc.lead_id,
+                        count(*) FILTER (WHERE pc.call_type = 'OUTGOING' AND NOT pc.is_connected AND (lc.last_conn IS NULL OR lc.last_conn < pc.started_at)) AS na,
+                        count(*) FILTER (WHERE pc.call_type IN ('MISSED', 'REJECTED', 'BLOCKED') AND (lc.last_out IS NULL OR lc.last_out < pc.started_at)) AS ms
+                 FROM pc LEFT JOIN lc ON lc.phone_key = pc.phone_key GROUP BY pc.lead_id) u
+           JOIN p ON p.lead_id = u.lead_id LEFT JOIN ft ON ft.lead_id = u.lead_id GROUP BY 1) x) AS unanswered,
         (SELECT COALESCE(json_agg(x), '[]') FROM (
            SELECT extract(isodow FROM pc.started_at AT TIME ZONE 'Asia/Kolkata')::int AS dow, extract(hour FROM pc.started_at AT TIME ZONE 'Asia/Kolkata')::int AS hour,
                   count(*)::int AS calls, count(*) FILTER (WHERE pc.is_connected)::int AS connected
