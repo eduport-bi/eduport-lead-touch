@@ -10,6 +10,8 @@ export interface Col<R> {
   width?: number;
   /** relative bar behind the number (0..1 given max) */
   bar?: boolean;
+  /** hover text on the column header */
+  tip?: string;
 }
 
 interface Props<R extends object> {
@@ -90,8 +92,8 @@ export function DataTable<R extends object>({ rows, columns, compact, onRowClick
                   : h.column.getToggleSortingHandler();
                 return (
                   <th key={h.id} className={`th ${(c?.header.length ?? 0) > 14 ? '!whitespace-normal min-w-[6.5rem] max-w-[8.5rem] align-bottom leading-tight' : ''} ${onHead ? 'cursor-pointer' : 'cursor-default'} select-none ${c?.align === 'right' || isNum((rows[0] as Record<string, unknown> | undefined)?.[h.id]) ? 'text-right' : ''}`} style={{ width: c?.width }} onClick={onHead}
-                    title={serverSort ? (sid ? 'Sort all the leads by this column' : 'This column cannot be sorted') : undefined}>
-                    {flexRender(h.column.columnDef.header, h.getContext())} {dir === 'asc' ? '▲' : dir === 'desc' ? '▼' : ''}
+                    title={[c?.tip, serverSort ? (sid ? 'Sort all the leads by this column' : 'This column cannot be sorted') : null].filter(Boolean).join(' · ') || undefined}>
+                    <span className={c?.tip ? 'cursor-help underline decoration-dotted underline-offset-2' : ''}>{flexRender(h.column.columnDef.header, h.getContext())}</span> {dir === 'asc' ? '▲' : dir === 'desc' ? '▼' : ''}
                   </th>
                 );
               })}

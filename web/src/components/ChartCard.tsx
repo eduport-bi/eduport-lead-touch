@@ -1,6 +1,6 @@
 import { titleCase, capFirst } from '../lib/format';
 import { useRef, useState, type ReactNode } from 'react';
-import { EmptyState, ErrorBoundary, ErrorNote, Icon, Popover, Skeleton } from './ui';
+import { EmptyState, ErrorBoundary, ErrorNote, HelpText, Icon, Popover, Skeleton } from './ui';
 import { downloadText, toCsv } from '../lib/format';
 import { useExportGate, verifyExportPassword } from '../lib/exportGate';
 import { useAuth, canDownload } from '../lib/auth';
@@ -86,7 +86,7 @@ export function ChartCard<Row extends object>(p: ChartCardProps<Row>) {
             {p.titleAddon && <span className="ml-1 shrink-0">{p.titleAddon}</span>}
             {p.help && (
               <Popover width="w-96" trigger={<button className="rounded p-0.5 text-ink-3 hover:text-ink" title="How is this computed?"><Icon.Help /></button>}>
-                <div className="text-xs leading-relaxed text-ink-2">{p.help}</div>
+                <HelpText text={p.help} />
               </Popover>
             )}
           </div>

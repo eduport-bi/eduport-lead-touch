@@ -1,4 +1,4 @@
-import { setCallFilters, useCallFilters } from '../lib/callFilters';
+import { clearFocus, removeFocus, setCallFilters, useCallFilters, useFocus } from '../lib/callFilters';
 import { titleCase } from '../lib/format';
 import { useState, type MouseEvent, type ReactNode } from 'react';
 import { DIM_LABEL, FILTER_MENU, PRESETS, useFilters, type Basis, type ListDim } from '../lib/filters';
@@ -45,7 +45,12 @@ function Seg<T extends string>({ value, onChange, options, stretch, tight }: { v
 const valueText = (v: string[]) => (v.length === 0 ? 'All' : v.length <= 2 ? v.join(', ') : `${v.length} selected`);
 
 export function FilterBar({ mode }: { mode?: 'payment' | 'calls' } = {}) {
-  const { f, set, setList, clearAll, activeCount } = useFilters();
+  const { f, set, setList, clearAll: clearFilters, activeCount: filterCount } = useFilters();
+  // Lead Call Analytics: bar and row picks count as filters here, and ✕ clears them too (user, 2026-12-01)
+  const focus = useFocus();
+  const shownFocus = mode === 'calls' ? focus : [];
+  const activeCount = filterCount + shownFocus.length;
+  const clearAll = () => { clearFilters(); clearFocus(); };
   const cf = useCallFilters();
   const [openDim, setOpenDim] = useState<ListDim | null>(null);
 
@@ -245,8 +250,14 @@ export function FilterBar({ mode }: { mode?: 'payment' | 'calls' } = {}) {
         </div>
       </div>
 
-      {chips.length > 0 && (
+      {(chips.length > 0 || shownFocus.length > 0) && (
         <div className="mt-2 flex flex-wrap gap-1">
+          {shownFocus.map((x) => (
+            <span key={`${x.dim}|${x.value}`} className="chip border-accent/40 bg-accent/10 text-ink" title="Picked on the page: every card shows only these leads">
+              {x.label}
+              <button className="text-ink-3 hover:text-ink" onClick={() => removeFocus(x)} title="Remove"><Icon.Close /></button>
+            </span>
+          ))}
           {chips.map((c) => (
             <span key={c.label} className="chip bg-surface">
               <button className="hover:text-ink" onClick={() => { const k = Object.keys(DIM_LABEL).find((k) => c.label.startsWith(`${DIM_LABEL[k]}:`)); if (k && FILTER_MENU.some((m) => m.key === k)) setOpenDim(k as ListDim); }}>{c.label}</button>

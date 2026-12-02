@@ -35,6 +35,13 @@ export class ErrorBoundary extends Component<{ children: ReactNode; label?: stri
 }
 
 /** Minimal popover anchored to its trigger */
+/** A help text, one sentence per line (user, 2026-12-01: long paragraphs go unread). Non-strings render as given. */
+export function HelpText({ text }: { text: ReactNode }) {
+  if (typeof text !== 'string') return <div className="text-xs leading-relaxed text-ink-2">{text}</div>;
+  const parts = text.split(/(?<=[.!?])\s+(?=[A-Z0-9(])/).map((s) => s.trim()).filter(Boolean);
+  return <div className="space-y-1 text-xs leading-snug text-ink-2">{parts.map((s, i) => <p key={i}>{s}</p>)}</div>;
+}
+
 export function Popover({ trigger, children, align = 'left', width = 'w-80', block = false }: { trigger: ReactNode; children: ReactNode | ((close: () => void) => ReactNode); align?: 'left' | 'right'; width?: string;
   /** fill the parent's width (a box of the filter pane grid) instead of shrinking to the trigger */
   block?: boolean }) {

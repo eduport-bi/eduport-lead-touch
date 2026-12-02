@@ -34,3 +34,23 @@ export function setCallFilters(patch: Partial<CallFilters>): void {
 export function useCallFilters(): CallFilters {
   return useSyncExternalStore((l) => { listeners.add(l); return () => listeners.delete(l); }, () => state, () => state);
 }
+
+/**
+ * Bar and row picks on the Lead Call Analytics page (user, 2026-12-01): a click on a bar, a table row or a heatmap cell narrows the WHOLE
+ * page to those leads, instead of opening a lead list (the tiles open the lists). Picks from different charts combine (AND); a second
+ * pick in the same chart replaces the first. Kept in memory only: a reload starts clean, so a forgotten pick never filters the page later.
+ */
+export type Focus = { dim: string; value: string; label: string };
+let focus: Focus[] = [];
+const focusListeners = new Set<() => void>();
+const emitFocus = () => focusListeners.forEach((l) => l());
+export function toggleFocus(f: Focus): void {
+  const same = focus.find((x) => x.dim === f.dim && x.value === f.value);
+  focus = same ? focus.filter((x) => x !== same) : [...focus.filter((x) => x.dim !== f.dim), f];
+  emitFocus();
+}
+export function removeFocus(f: Focus): void { focus = focus.filter((x) => x !== f); emitFocus(); }
+export function clearFocus(): void { if (focus.length) { focus = []; emitFocus(); } }
+export function useFocus(): Focus[] {
+  return useSyncExternalStore((l) => { focusListeners.add(l); return () => focusListeners.delete(l); }, () => focus, () => focus);
+}

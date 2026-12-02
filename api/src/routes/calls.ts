@@ -160,6 +160,7 @@ async function runCalls(sql: Sql, f: Filters, periods: Periods, q: Record<string
                 ELSE 'No call in the ' || ${recentDays}::text || ' days before paying' END`,
     };
     const MISSED_T = sql`('MISSED', 'REJECTED', 'BLOCKED')`;
+    const METRIC_KEYS = new Set(['leads', 'called', 'not_called', 'connected', 'effort', 'converted', 'paid', 'never_reached', 'missed', 'talk', 'paid_no_connect', 'outgoing']);
     // the next outgoing Sales call after a missed one, precomputed nightly (analytics.mv_call_next_out, sql/065)
     const callBack = sql`LEFT JOIN (SELECT n.call_id, n.next_out AS next FROM analytics.mv_call_next_out n) cb ON cb.call_id = m.call_id`;
     const missedKey = sql`CASE WHEN cb.next IS NULL THEN 'Never called back' WHEN cb.next - m.started_at < interval '1 hour' THEN 'Called back within 1 h'
@@ -168,22 +169,21 @@ async function runCalls(sql: Sql, f: Filters, periods: Periods, q: Record<string
                        WHEN pc.call_type = 'INCOMING' THEN 'Incoming' ELSE 'Missed' END`;
     const neverFixed = sql`((pc.call_type = 'OUTGOING' AND NOT pc.is_connected AND (lc.last_conn IS NULL OR lc.last_conn < pc.started_at))
                        OR (pc.call_type IN ${MISSED_T} AND (lc.last_out IS NULL OR lc.last_out < pc.started_at)))`;
-    // the lead list: which leads (a tile), narrowed to one bar / row / cell
-    let drillSel: Frag | null = null;
-    if (dr) {
-      const METRIC: Record<string, Frag> = {
+    // Which leads one tile, bar, row or cell stands for. T = where to look for the lead's calls: pc (the page's leads) for the lead lists,
+    // c (all the calls of the lead set, before the page's leads are picked) for the page picks below.
+    const metricOf = (T: Frag): Record<string, Frag> => ({
         leads: sql`true`, called: sql`p.calls > 0`, not_called: sql`p.calls = 0`, connected: sql`p.conn > 0`, effort: sql`p.effort`, converted: sql`p.converted`,
         paid: sql`p.paid`, never_reached: sql`p.never_reached`, missed: sql`p.missed > 0`, talk: sql`p.talk > 0`, paid_no_connect: sql`p.paid AND p.conn = 0`,
-        outgoing: sql`p.out_calls > 0`, incoming: sql`EXISTS (SELECT 1 FROM pc WHERE pc.lead_id = p.lead_id AND pc.call_type = 'INCOMING')`,
+        outgoing: sql`p.out_calls > 0`, incoming: sql`p.lead_id IN (SELECT pc.lead_id FROM ${T} pc WHERE pc.call_type = 'INCOMING')`,
         called_out_only: sql`p.out_calls > 0 AND p.in_calls = 0`, called_in_only: sql`p.out_calls = 0 AND p.in_calls > 0`, called_both: sql`p.out_calls > 0 AND p.in_calls > 0`,
         conn_out_only: sql`p.out_conn > 0 AND p.in_conn = 0`, conn_in_only: sql`p.out_conn = 0 AND p.in_conn > 0`, conn_both: sql`p.out_conn > 0 AND p.in_conn > 0`,
         never_out_only: sql`p.never_reached AND p.out_calls > 0 AND p.in_calls = 0`, never_in_only: sql`p.never_reached AND p.out_calls = 0 AND p.in_calls > 0`,
         never_both: sql`p.never_reached AND p.out_calls > 0 AND p.in_calls > 0`,
-      };
-      const cm = Object.prototype.hasOwnProperty.call(METRIC, q.cm ?? '') ? q.cm! : 'leads';
-
-      // one bar / row / cell; a sub-row adds a second one (cdim2 / cval2)
-      const condOf = (dd: string, dv: string): Frag => {
+    });
+    // one bar / row / cell (dd = which chart, dv = which bar); metric = a funnel bar. Call-level bars test `lead_id IN (one pass over the calls)`.
+    // No join of lc onto p / sel here: the planner's CTE estimates (billions of rows) split such a join into 500,000+ batches on disk (33 s for
+    // 2,519 leads, 2026-12-01); last_conn comes from p0, which already holds lc.
+    const condOf = (T: Frag, dd: string, dv: string): Frag => {
       const named = /^(dim|cmp):(.+)$/.exec(dd);
       return dd === 'reasons' ? sql`NOT p.paid AND ${K.reasons} = ${dv}`
         : dd === 'by_calls' || dd === 'by_connected' || dd === 'first_call' ? sql`${K[dd]} = ${dv}`
@@ -193,26 +193,38 @@ async function runCalls(sql: Sql, f: Filters, periods: Periods, q: Record<string
         : dd === 'class' ? sql`COALESCE(p.class_group, '(no class)') = ${dv}`
         : named && named[1] === 'dim' && DIMS[named[2]!] ? sql`${dimExpr(DIMS[named[2]!]!)} = ${dv}`
         : named && named[1] === 'cmp' && CMP[named[2]!] ? sql`${dimExpr(CMP[named[2]!]!)} = ${dv}`
-        : dd === 'unanswered' ? sql`${dimExpr(TP)} = ${dv} AND EXISTS (SELECT 1 FROM pc WHERE pc.lead_id = p.lead_id AND ${neverFixed})`
-        : dd === 'missed' ? sql`EXISTS (SELECT 1 FROM pc m ${callBack} WHERE m.lead_id = p.lead_id AND m.call_type IN ${MISSED_T} AND ${missedKey} = ${dv})`
-        : dd === 'results' ? sql`EXISTS (SELECT 1 FROM pc WHERE pc.lead_id = p.lead_id AND ${resultKey} = ${dv})`
-        : dd === 'heat' && /^[1-7]\|\d{1,2}$/.test(dv) ? sql`EXISTS (SELECT 1 FROM pc WHERE pc.lead_id = p.lead_id AND pc.call_type = 'OUTGOING'
+        : dd === 'unanswered' ? sql`${dimExpr(TP)} = ${dv} AND p.lead_id IN (SELECT pc.lead_id FROM ${T} pc LEFT JOIN lc ON lc.phone_key = pc.phone_key WHERE ${neverFixed})`
+        : dd === 'missed' ? sql`p.lead_id IN (SELECT m.lead_id FROM ${T} m ${callBack} WHERE m.call_type IN ${MISSED_T} AND ${missedKey} = ${dv})`
+        : dd === 'results' ? sql`p.lead_id IN (SELECT pc.lead_id FROM ${T} pc WHERE ${resultKey} = ${dv})`
+        : dd === 'heat' && /^[1-7]\|\d{1,2}$/.test(dv) ? sql`p.lead_id IN (SELECT pc.lead_id FROM ${T} pc WHERE pc.call_type = 'OUTGOING'
               AND extract(isodow FROM pc.started_at AT TIME ZONE 'Asia/Kolkata') = ${Number(dv.split('|')[0])} AND extract(hour FROM pc.started_at AT TIME ZONE 'Asia/Kolkata') = ${Number(dv.split('|')[1])})`
+        : dd === 'metric' && METRIC_KEYS.has(dv) ? metricOf(T)[dv]!
         : sql`true`;
-      };
-      const dimCond = sql`${condOf(q.cdim ?? '', q.cval ?? '')} AND ${condOf(q.cdim2 ?? '', q.cval2 ?? '')}`;
-      // the credited touch is the costly step (every touch of every lead): only when a touch-point row asks for it
-      const touchy = (d: string) => d === 'unanswered' || /^(dim|cmp):(touch_point|medium|campaign)$/.test(d);
+    };
+    // Page picks (user, 2026-12-01): bars / rows the viewer clicked narrow the WHOLE page (they combine); focus = JSON [[chart, bar], ...]
+    let focus: [string, string][] = [];
+    try { const v: unknown = JSON.parse(q.focus || '[]'); if (Array.isArray(v)) focus = v.filter((x): x is [string, string] => Array.isArray(x) && typeof x[0] === 'string' && typeof x[1] === 'string').slice(0, 8); } catch { focus = []; }
+    const focusCond = focus.reduce<Frag>((acc, [d, v]) => sql`${acc} AND ${condOf(sql`c`, d, v)}`, sql`true`);
+    // the charts that need the credited touch (ft)
+    const touchy = (d: string) => d === 'unanswered' || /^(dim|cmp):(touch_point|medium|campaign)$/.test(d);
+    // the lead list: which leads (a tile), narrowed to one bar / row / cell
+    let drillSel: Frag | null = null;
+    if (dr) {
+      const METRIC = metricOf(sql`pc`);
+      const cm = Object.prototype.hasOwnProperty.call(METRIC, q.cm ?? '') ? q.cm! : 'leads';
+      // a sub-row adds a second one (cdim2 / cval2)
+      const dimCond = sql`${condOf(sql`pc`, q.cdim ?? '', q.cval ?? '')} AND ${condOf(sql`pc`, q.cdim2 ?? '', q.cval2 ?? '')}`;
       const needFt = touchy(q.cdim ?? '') || touchy(q.cdim2 ?? '');
-      const SORT: Record<string, string> = { calls: 's.calls', conn: 's.conn', talk_min: 's.talk_min', first_call: 's.first_call', came_in: 's.came_in', first_pay: 's.first_pay', lead_name: 'l.name', owner_name: 's.owner_name' };
+      const SORT: Record<string, string> = { calls: 's.calls', conn: 's.conn', talk_min: 's.talk_min', first_call: 's.first_call', last_conn: 's.last_conn', came_in: 's.came_in', first_pay: 's.first_pay', lead_name: 'l.name', owner_name: 's.owner_name' };
       const sortCol = SORT[q.sort ?? ''] ?? 's.calls';
       const dir = q.dir === 'asc' ? 'ASC' : 'DESC';
       const term = (q.q ?? '').trim();
       const like = `%${term}%`;
       drillSel = sql`, sel AS MATERIALIZED (
         SELECT p.lead_id, p.calls, p.conn, round(p.talk / 60.0, 1)::float8 AS talk_min, p.first_call, p.came_in, p.first_pay::text AS first_pay, p.paid, p.converted,
-               p.owner_name, p.lead_stage, p.class_group, p.lead_source, ${needFt ? sql`COALESCE(ft.touch_point, '(no touch)')` : sql`NULL::text`} AS touch_point
-        FROM p ${needFt ? sql`LEFT JOIN ft ON ft.lead_id = p.lead_id` : sql``} LEFT JOIN lc ON lc.phone_key = p.phone_key
+               p.owner_name, p.lead_stage, p.class_group, p.lead_source, ${needFt ? sql`COALESCE(ft.touch_point, '(no touch)')` : sql`NULL::text`} AS touch_point,
+               p.last_conn   -- the latest Sales call that got through, ANY date (user, 2026-12-01: shows why a lead is 'connected before these dates')
+        FROM p ${needFt ? sql`LEFT JOIN ft ON ft.lead_id = p.lead_id` : sql``}
         WHERE ${METRIC[cm]!} AND ${dimCond})
       SELECT s.*, COALESCE(l.name, s.lead_id) AS lead_name, l.first_name__c AS first_name, l.last_name__c AS last_name, l.mobile_number__c AS mobile, count(*) OVER ()::int AS total_rows
       FROM sel s LEFT JOIN salesforce.lead_master__c l ON l.id = s.lead_id
@@ -220,6 +232,32 @@ async function runCalls(sql: Sql, f: Filters, periods: Periods, q: Record<string
       ORDER BY ${sql.unsafe(sortCol)} ${sql.unsafe(dir)} NULLS LAST, s.lead_id LIMIT ${dr.limit} OFFSET ${dr.offset}`;
     }
 
+    // the credited touch is costly (every touch of every lead): it moves before the page's leads only when a page pick needs it
+    const focusFt = focus.some(([d]) => touchy(d));
+    const ftSrc = focusFt ? sql`p0` : sql`p`;
+    const ftCtes = sql`
+      -- Credit touch (user, 2026-11-30; was the first touch): the lead's LAST touch in the selection (Created / Call basis: any touch; Touch basis:
+      -- in the dates), for a converted lead the last one up to its payment day. An Eduport App touch gets no credit when it came less than 30
+      -- minutes before the payment (the Overview rule) or when a Sales call reached the lead in the 5 days BEFORE the install (the call, not
+      -- the app, brought the lead); the touch before it gets the credit. When it was the only touch, the lead is '(no touch)'.
+      ftc AS MATERIALIZED (
+        SELECT t.lead_id, t.touch_point, t.medium, t.campaign, t.touch_at, t.touch_id,
+               (t.touch_point = 'Eduport App' AND ${appQuickTouch(sql)}) AS quick,
+               -- precomputed nightly (analytics.mv_app_touch_called, sql/065): the same test, once per touch instead of per view
+               (t.touch_point = 'Eduport App' AND p.phone_key IS NOT NULL AND EXISTS (SELECT 1 FROM analytics.mv_app_touch_called a WHERE a.touch_id = t.touch_id)) AS called_before
+        FROM analytics.mv_touch_flat t JOIN ${ftSrc} p ON p.lead_id = t.lead_id
+        WHERE (NOT p.converted OR t.touch_at < ((p.first_pay + 1)::timestamp AT TIME ZONE 'Asia/Kolkata'))
+          ${touch && !callBasis ? sql`AND t.touch_date BETWEEN ${p.from} AND ${p.to}` : sql``}),
+      ft AS MATERIALIZED (
+        SELECT p.lead_id, k.touch_point, k.medium, k.campaign,
+               NULL::text AS fallback   -- no touch left: (no touch), whichever rule removed it (user, 2026-11-30)
+        FROM ${ftSrc} p LEFT JOIN (SELECT DISTINCT ON (ftc.lead_id) ftc.* FROM ftc WHERE NOT ftc.quick AND NOT ftc.called_before ORDER BY ftc.lead_id, ftc.touch_at DESC, ftc.touch_id DESC) k
+          ON k.lead_id = p.lead_id),
+`;
+    const pCte = sql`
+      p AS MATERIALIZED (SELECT p.* FROM p0 p ${focusFt ? sql`LEFT JOIN ft ON ft.lead_id = p.lead_id` : sql``}
+        WHERE ${calledCond} AND ${focusCond}),
+`;
     const mainQ = sql<Record<string, unknown>[]>`
       WITH l AS MATERIALIZED (${leadSet}),
       c AS MATERIALIZED (
@@ -257,6 +295,7 @@ async function runCalls(sql: Sql, f: Filters, periods: Periods, q: Record<string
         CROSS JOIN LATERAL (SELECT CASE WHEN (pa.first_pay IS NOT NULL AND pa.first_pay >= (c.came_in AT TIME ZONE 'Asia/Kolkata')::date) THEN ((pa.first_pay + 1)::timestamp AT TIME ZONE 'Asia/Kolkata') ELSE ${windowEnd} END AS t) we
         GROUP BY c.lead_id),
       -- every Sales call to these numbers, any date: the first and last connected call and the last outgoing call (callbacks, #5 #7 #13)
+      -- every Sales call to these numbers, any date: the first and last connected call and the last outgoing call (callbacks, #5 #7 #13)
       lc AS MATERIALIZED (
         SELECT c7.number_last10 AS phone_key, min(c7.started_at) FILTER (WHERE c7.is_connected) AS first_conn, max(c7.started_at) FILTER (WHERE c7.is_connected) AS last_conn,
                max(c7.started_at) FILTER (WHERE c7.call_type = 'OUTGOING') AS last_out
@@ -273,27 +312,10 @@ async function runCalls(sql: Sql, f: Filters, periods: Periods, q: Record<string
                COALESCE(ca.in_calls, 0) AS in_calls, COALESCE(ca.in_conn, 0) AS in_conn, ca.last_before_pay, COALESCE(ca.talk_win, 0) AS talk_win, COALESCE(ca.n_win, 0) AS n_win, COALESCE(ca.conn_win, 0) AS conn_win,
                -- #5 never reached: called, no call connected, and no connected Sales call after it either (no callback that got through)
                (COALESCE(ca.calls, 0) > 0 AND COALESCE(ca.conn, 0) = 0 AND (lc.last_conn IS NULL OR lc.last_conn < ca.first_call)) AS never_reached,
-               (lc.first_conn IS NOT NULL AND lc.first_conn < l.came_in) AS connected_before,
+               (lc.first_conn IS NOT NULL AND lc.first_conn < l.came_in) AS connected_before, lc.last_conn,
                COALESCE(ca.calls_before_pay, 0) AS calls_before_pay, COALESCE(ca.conn_before_pay, 0) AS conn_before_pay, COALESCE(ca.talk_before_pay, 0) AS talk_before_pay, pa.first_pay
         FROM l LEFT JOIN ca ON ca.lead_id = l.lead_id LEFT JOIN pa ON pa.lead_id = l.lead_id LEFT JOIN lc ON lc.phone_key = l.phone_key),
-      p AS MATERIALIZED (SELECT p.* FROM p0 p WHERE ${calledCond}),
-      -- Credit touch (user, 2026-11-30; was the first touch): the lead's LAST touch in the selection (Created / Call basis: any touch; Touch basis:
-      -- in the dates), for a converted lead the last one up to its payment day. An Eduport App touch gets no credit when it came less than 30
-      -- minutes before the payment (the Overview rule) or when a Sales call reached the lead in the 5 days BEFORE the install (the call, not
-      -- the app, brought the lead); the touch before it gets the credit. When it was the only touch, the lead is '(no touch)'.
-      ftc AS MATERIALIZED (
-        SELECT t.lead_id, t.touch_point, t.medium, t.campaign, t.touch_at, t.touch_id,
-               (t.touch_point = 'Eduport App' AND ${appQuickTouch(sql)}) AS quick,
-               -- precomputed nightly (analytics.mv_app_touch_called, sql/065): the same test, once per touch instead of per view
-               (t.touch_point = 'Eduport App' AND p.phone_key IS NOT NULL AND EXISTS (SELECT 1 FROM analytics.mv_app_touch_called a WHERE a.touch_id = t.touch_id)) AS called_before
-        FROM analytics.mv_touch_flat t JOIN p ON p.lead_id = t.lead_id
-        WHERE (NOT p.converted OR t.touch_at < ((p.first_pay + 1)::timestamp AT TIME ZONE 'Asia/Kolkata'))
-          ${touch && !callBasis ? sql`AND t.touch_date BETWEEN ${p.from} AND ${p.to}` : sql``}),
-      ft AS MATERIALIZED (
-        SELECT p.lead_id, k.touch_point, k.medium, k.campaign,
-               NULL::text AS fallback   -- no touch left: (no touch), whichever rule removed it (user, 2026-11-30)
-        FROM p LEFT JOIN (SELECT DISTINCT ON (ftc.lead_id) ftc.* FROM ftc WHERE NOT ftc.quick AND NOT ftc.called_before ORDER BY ftc.lead_id, ftc.touch_at DESC, ftc.touch_id DESC) k
-          ON k.lead_id = p.lead_id),
+      ${focusFt ? sql`${ftCtes}${pCte}` : sql`${pCte}${ftCtes}`}
       pc AS MATERIALIZED (SELECT c.* FROM c WHERE c.lead_id IN (SELECT p.lead_id FROM p)),
       -- Talk time (user, 2026-11-30): the SAME calls as the rest of the page (the filters, the basis), for a converted lead only up to its
       -- payment day. Was a separate 7-90 day window and owner switch, which put called leads under No calls.
@@ -389,11 +411,11 @@ async function runCalls(sql: Sql, f: Filters, periods: Periods, q: Record<string
       call_types: row!.call_types, paid_no_connect: row!.paid_no_connect,
       definitions: {
         calls: callBasis
-          ? 'Sales calls dated in the range, matched to the lead by phone number. A lead comes in at its first call in the range.'
-          : 'Sales calls to the lead\'s number since it came in: its creation, or on the Touch basis its first touch in the dates when that is earlier.',
+          ? 'Sales calls in the dates, matched to leads by number. A lead comes in at its first call.'
+          : 'Sales calls since the lead came in: created, or its first touch in the dates.',
         converted: convConnected
-          ? 'Converted = a connected lead that made its first valid payment on or after the day it came in. Conv % = converted ÷ connected leads.'
-          : 'Converted = first valid payment on or after the day the lead came in. Conv % = converted ÷ leads.',
+          ? 'Converted = connected, and first paid after coming in. Conv % = converted ÷ connected leads.'
+          : 'Converted = first paid after coming in. Conv % = converted ÷ leads.',
         effort: `Enough effort = ${[effConn === null ? null : effConn ? `a connected call of ${effConn >= 60 ? `${effConn / 60} min` : `${effConn} s`}+` : 'connected at least once', effCalls === null ? null : `${effCalls}+ calls made`].filter(Boolean).join(', or ')}.`,
         sales_only: 'Only calls by Sales staff (Callyzer department Sales today) are stored and counted.',
       },
@@ -405,7 +427,7 @@ calls.get('/calls', (c) => handle(c, ({ sql, f, periods, q }) => runCalls(sql, f
 
 // the leads behind any number of the page (GET /api/calls/leads: page, limit, sort, dir, q = search; cm, cdim, cval = which number)
 const CALL_LEAD_COLS = ['lead_name', 'first_name', 'last_name', 'mobile', 'lead_stage', 'class_group', 'lead_source', 'owner_name', 'touch_point',
-  'came_in', 'calls', 'conn', 'talk_min', 'first_call', 'paid', 'first_pay', 'converted'] as const;
+  'came_in', 'calls', 'conn', 'talk_min', 'first_call', 'last_conn', 'paid', 'first_pay', 'converted'] as const;
 const maskLead = (r: Record<string, unknown>, role: Role): Record<string, unknown> => ({ ...r, mobile: maskPhone(r.mobile as string | null, role),
   first_name: maskName(r.first_name as string | null, role), last_name: maskName(r.last_name as string | null, role) });
 calls.get('/calls/leads', (c) =>
@@ -502,11 +524,11 @@ calls.get('/calls/activity', (c) =>
         .map((x) => ({ ...x, logged_pct: pct(x.cz_days - x.cz_not_logged, x.cz_days), real_pct: pct(x.sf_days - x.sf_no_call, x.sf_days) }))
         .sort((a, b) => (b.cz_not_logged + b.sf_no_call) - (a.cz_not_logged + a.sf_no_call)),
       rules: {
-        window: "A call by the BDE who acted, to the lead's number, on the same day, any time before the action. A call after the action does not count.",
-        logging: 'Callyzer → Salesforce, in lead-days (one BDE, one lead, one day). Not logged = Callyzer shows an outgoing call by the BDE to the lead that day, and Salesforce has no task by that BDE on that lead that day. No real call = a task that day with no outgoing call by that BDE to the lead that day, before or after it.',
-        differ: 'The two checks count different things, so they do not match. The first counts Salesforce actions (stage changes, IC statuses and tasks; one lead-day can hold several), most of them need a CONNECTED call, and only calls before the action count. The second counts lead-days, tasks only, and any outgoing call that day, before or after the task.',
-        dial: 'Needs a dial (an outgoing call): stage New → Not Connected; a follow-up task with a DNP-type reason.',
-        connect: 'Needs a connected call: any other stage change (not Converted); IC status set to Not Interested, Follow Up, May Buy Later or Ready To Pay; a follow-up task with any other reason.',
+        window: 'Counts = a call by the same BDE, to the lead, earlier the same day. A call after the action does not count.',
+        logging: 'Per BDE, lead and day. Not logged = a Callyzer call, but no Salesforce task. No real call = a task, but no outgoing call that day.',
+        differ: 'The two checks count different things. The first counts actions, and only calls before them. The second counts task days, and any call that day.',
+        dial: 'Needs a dial: stage New → Not Connected, or a DNP-type follow-up task.',
+        connect: 'Needs a connect: any other stage change (not Converted), IC status Not Interested, Follow Up, May Buy Later or Ready To Pay, or any other follow-up task.',
       },
     };
   }),
