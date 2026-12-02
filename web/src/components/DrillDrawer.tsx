@@ -4,7 +4,6 @@ import { useFilters, DIM_LABEL, type ListDim } from '../lib/filters';
 import { fmtDateTime, fmtInt, fmtINR, titleCase } from '../lib/format';
 import { DataTable, type Col } from './DataTable';
 import { LeadDrawer } from './LeadDrawer';
-import { DrillSummary } from './DrillSummary';
 import { ErrorNote, Icon, Skeleton, useDebounce } from './ui';
 import { useExportGate } from '../lib/exportGate';
 import { useAuth, canDownload } from '../lib/auth';
@@ -133,12 +132,12 @@ export function DrillDrawer({ drill, onClose }: { drill: Drill; onClose: () => v
   const [dl, setDl] = useState(false);
   const requestExport = useExportGate();
   const { user } = useAuth();
-  const [view, setView] = useState<'summary' | 'list'>(drill.summary ? 'summary' : 'list');
-  // a row picked on the summary narrows the drawer to that value (on top of the drill's own dim)
+  // a card opens straight on its lead list (user, 2026-12-02: the summary tables were removed)
+  const view = 'list' as 'summary' | 'list';
   const [pick, setPick] = useState<{ dim: string; value: string } | null>(null);
   const q = useDebounce(search, 300);
   useEffect(() => { setPage(1); }, [q, drill.metric, drill.dim, drill.value, pick]);
-  useEffect(() => { setView(drill.summary ? 'summary' : 'list'); setPick(null); }, [drill]);
+  useEffect(() => { setPick(null); }, [drill]);
   useEffect(() => { const k = (e: KeyboardEvent) => { if (e.key === 'Escape' && !leadId) onClose(); }; document.addEventListener('keydown', k); return () => document.removeEventListener('keydown', k); }, [onClose, leadId]);
 
   const dim = pick?.dim ?? drill.dim; const value = pick?.value ?? drill.value;
@@ -168,12 +167,6 @@ export function DrillDrawer({ drill, onClose }: { drill: Drill; onClose: () => v
             <div className="text-[11px] text-ink-3">{drill.subtitle ?? METRIC_LABEL[drill.metric]} · {view === 'summary' ? 'click a value to see those leads' : 'click a row for the full lead record'}{d?.masked ? ' · phone and email are masked on this public site' : ''}</div>
           </div>
           <div className="flex items-center gap-1.5">
-            {(!drill.path || drill.summaryPath) && (
-              <div className="inline-flex rounded-lg border border-line bg-surface-2 p-0.5 text-[11px] font-medium">
-                <button className={`rounded-md px-2.5 py-1 ${view === 'summary' ? 'bg-surface text-accent shadow-sm' : 'text-ink-2 hover:text-ink'}`} onClick={() => setView('summary')}>Summary</button>
-                <button className={`rounded-md px-2.5 py-1 ${view === 'list' ? 'bg-surface text-accent shadow-sm' : 'text-ink-2 hover:text-ink'}`} onClick={() => setView('list')}>All leads</button>
-              </div>
-            )}
             {view === 'list' && <input className="input w-56" placeholder="Search name, phone, LM-id…" value={search} onChange={(e) => setSearch(e.target.value)} />}
             {canFilterPage && (
               <button className="btn" title="Apply this value as a page filter" onClick={() => { toggleValue(dim as ListDim, value!); onClose(); }}><Icon.Plus /> Filter page by this</button>
@@ -186,7 +179,6 @@ export function DrillDrawer({ drill, onClose }: { drill: Drill; onClose: () => v
         </div>
 
         <div className="min-h-0 flex-1 overflow-hidden p-3">
-          {view === 'summary' && <DrillSummary params={base} path={drill.summaryPath} onPick={(pd, pv) => { setPick({ dim: pd, value: pv }); setView('list'); }} />}
           {view === 'list' && r.error && <ErrorNote error={r.error} onRetry={r.refetch} />}
           {view === 'list' && !d && r.isLoading && <div className="space-y-2"><Skeleton /><Skeleton /><Skeleton className="h-64" /></div>}
           {view === 'list' && d && (
