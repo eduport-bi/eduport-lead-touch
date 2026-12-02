@@ -447,7 +447,7 @@ export default function Calls() {
 
       <ChartCard title="Calls and conversion" tone="tone-pink" isTable fitContent rows={srcRows} columns={colsFor(SRC_KEYS)} height={260} fileName="Calls and conversion" {...common}
         subtitle={split !== 'none' ? `Calling and sales by ${DIM_LABEL[srcBy]!.toLowerCase()}. Click + for each ${DIM_LABEL[split]!.toLowerCase()}, a row to filter.` : 'Calling and sales for each value. Click a row to filter.'}
-        help="Touch point = the credited touch: the last one before paying. An app touch under 30 min before paying gets no credit. Nor does one within 5 days after a Sales call got through. The touch before it gets the credit. Lead source = the source on the lead."
+        help="Touch point = the credited touch: the last one before paying. An app touch under 30 min before paying gets no credit. Nor does one within 5 days after an outgoing Sales call got through. The touch before it gets the credit. Lead source = the source on the lead."
         titleAddon={<span className="flex items-center gap-1.5 text-xs text-ink-3">
           <select className="input h-7 py-0 text-xs" value={srcBy} onChange={(e) => setSrcBy(e.target.value as SplitDim)}>
             {SPLIT_DIMS.map((x) => <option key={x} value={x}>{DIM_LABEL[x]}</option>)}
