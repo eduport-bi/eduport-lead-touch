@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { DRAFT_PAGES } from '../components/AppShell';
 import { ChartCard } from '../components/ChartCard';
 import { DataTable, type Col } from '../components/DataTable';
@@ -276,7 +276,19 @@ export default function Calls() {
     eff_calls: cf.effCalls, eff_conn: cf.effConn === 'any' ? '0' : cf.effConn,
     dim_by: srcBy, dim_split: split === 'none' ? '' : split, cmp_by: cmpBy,
   };
+  // (2026-12-02) the page's own numbers in one request (split into halves, the first screen came only ~2 s sooner: the shared base is ~11 s
+  // of each). Compare and the BDE activity check start only once the page is scrolled near them (400 px ahead), and Compare asks only
+  // for its own rows (part=compare, ~10 s per period instead of ~15 s).
   const q = useApi<CallsResponse>('/calls', callParams);
+  const restRef = useRef<HTMLDivElement>(null);
+  const [restNear, setRestNear] = useState(false);
+  useEffect(() => {
+    const el = restRef.current;
+    if (!el || typeof IntersectionObserver === 'undefined') { setRestNear(true); return; }
+    const io = new IntersectionObserver(([e]) => { if (e && (e.isIntersecting || e.boundingClientRect.top < 0)) setRestNear(true); }, { rootMargin: '400px 0px' });
+    io.observe(el);
+    return () => io.disconnect();
+  }, []);
   // the lower part of the page (the Compare card, the BDE activity check) starts only once the page's own numbers are in (user, 2026-12-01):
   // the three heavy Calls calculations at once shared the database's two cores and kept the tiles at 0 for longer.
   // Done = answered or failed, nothing in flight (a filter change waits again).
@@ -288,7 +300,7 @@ export default function Calls() {
     extra: { ...callParams, cm, cdim, cval, ...more } });
   // the activity check reads the dates and lead filters only (not the call basis)
   const [actBy, setActBy] = useState('action');
-  const qa = useApi<ActivityResponse>('/calls/activity', { ...params, act_by: actBy }, { enabled: topDone });
+  const qa = useApi<ActivityResponse>('/calls/activity', { ...params, act_by: actBy }, { enabled: topDone && restNear });
   const ad = qa.data?.data;
   const [bdeSearch, setBdeSearch] = useState('');
   const [bdeAll, setBdeAll] = useState(false);
@@ -298,8 +310,8 @@ export default function Calls() {
   const d = q.data?.data;
   // the two Compare periods: their own dates, every other filter as on the page
   const ra = periodRange(cmpKind, cmpA), rb = periodRange(cmpKind, cmpB);
-  const qA = useApi<CallsResponse>('/calls', { ...callParams, from: ra?.from ?? f.from, to: ra?.to ?? f.to, preset: 'custom' }, { enabled: !!ra && topDone });
-  const qB = useApi<CallsResponse>('/calls', { ...callParams, from: rb?.from ?? f.from, to: rb?.to ?? f.to, preset: 'custom' }, { enabled: !!rb && topDone });
+  const qA = useApi<CallsResponse>('/calls', { ...callParams, from: ra?.from ?? f.from, to: ra?.to ?? f.to, preset: 'custom', part: 'compare' }, { enabled: !!ra && topDone && restNear });
+  const qB = useApi<CallsResponse>('/calls', { ...callParams, from: rb?.from ?? f.from, to: rb?.to ?? f.to, preset: 'custom', part: 'compare' }, { enabled: !!rb && topDone && restNear });
   const setKind = (k: CmpKind) => { const [a, b] = defaultPeriods(k); setCmpKind(k); setCmpA(a); setCmpB(b); };
 
   const k = d?.kpis;
@@ -313,7 +325,7 @@ export default function Calls() {
 
   // Calls and conversion: rows by one field, split by a second
   const SRC_KEYS: (keyof MRow)[] = ['leads', 'called_pct', 'calls_per_lead', 'connected_pct', 'effort_pct', 'converted', 'conv_pct', 'calls_before_avg'];
-  const srcRows = d?.dims.rows ?? [];
+  const srcRows = d?.dims?.rows ?? [];
 
   // Compare (user, 2026-11-30): rows by one field, the chosen measures for the First period (blue), the Second (orange), and the change
   const [cmpSlow, setCmpSlow] = useState(false);
@@ -341,6 +353,7 @@ export default function Calls() {
   const heat = useMemo(() => new Map((d?.heat ?? []).map((h) => [`${DOW[h.dow - 1]}|${h.hour}`, h])), [d]);
   const heatGet = (r: string, c: string) => { const h = heat.get(`${r}|${c}`); return h && h.calls >= 20 ? Math.round((h.connected / h.calls) * 100) : null; };
   const common = { loading: q.isLoading, error: q.error, onRetry: q.refetch };
+  const commonRest = common;
   const byText = 'calls by any Sales staff';
   const bands = ordered(bandBy === 'calls' ? 'by_calls' : 'by_connected', bandBy === 'calls' ? d?.by_calls : d?.by_connected);
   const attempts = ordered('attempts', d?.attempts);
@@ -445,7 +458,8 @@ export default function Calls() {
         </div>
       )}
 
-      <ChartCard title="Calls and conversion" tone="tone-pink" isTable fitContent rows={srcRows} columns={colsFor(SRC_KEYS)} height={260} fileName="Calls and conversion" {...common}
+      <div ref={restRef} />
+      <ChartCard title="Calls and conversion" tone="tone-pink" isTable fitContent rows={srcRows} columns={colsFor(SRC_KEYS)} height={260} fileName="Calls and conversion" {...commonRest}
         subtitle={split !== 'none' ? `Calling and sales by ${DIM_LABEL[srcBy]!.toLowerCase()}. Click + for each ${DIM_LABEL[split]!.toLowerCase()}, a row to filter.` : 'Calling and sales for each value. Click a row to filter.'}
         help="Touch point = the credited touch: the last one before paying. An app touch under 30 min before paying gets no credit. Nor does one within 5 days after an outgoing Sales call got through. The touch before it gets the credit. Lead source = the source on the lead."
         titleAddon={<span className="flex items-center gap-1.5 text-xs text-ink-3">
@@ -465,7 +479,7 @@ export default function Calls() {
 
       {/* one row of three (user, 2026-11-30) */}
       <div className="grid gap-4 xl:grid-cols-3">
-        <ChartCard title="Talk time and conversion" tone="tone-teal" {...common} rows={talk} height={6 * 28 + 16}
+        <ChartCard title="Talk time and conversion" tone="tone-teal" {...commonRest} rows={talk} height={6 * 28 + 16}
           subtitle={talkView === 'all'
             ? `Does more talk mean more sales? Leads by their talk time with Sales${talkDays === 'all' ? '' : `, last ${talkDays} days before paying (or before the end of the dates)`}. Hover: conversion % of the band's leads.`
             : `How much talk the ${fmtInt(talk.reduce((a, r) => a + (r.converted ?? 0), 0))} converted leads had before paying${talkDays === 'all' ? '' : `, last ${talkDays} days`}.`}
@@ -481,18 +495,18 @@ export default function Calls() {
               : <HBars colorful data={talk.map((r) => ({ key: r.key, value: r.converted ?? 0, secondary: convTotal ? ((r.converted ?? 0) / convTotal) * 100 : undefined }))} valueLabel="Converted leads" secondaryLabel="Share of converted" onClick={(x) => pickBar(`Talk time: ${x}`, 'talk', x)} />;
           })()}
         </ChartCard>
-        <ChartCard title="Paid without a connected call" tone="tone-orange" {...common} rows={pnc} height={5 * 28 + 16}
+        <ChartCard title="Paid without a connected call" tone="tone-orange" {...commonRest} rows={pnc} height={5 * 28 + 16}
           subtitle={`${fmtInt(pnc.reduce((a, r) => a + r.value, 0))} leads paid though no call with them connected in these dates.`}
           actions={<Segmented size="xs" value={recentDays} onChange={setRecentDays} options={[{ value: '3', label: '3 d' }, { value: '7', label: '7 d' }, { value: '14', label: '14 d' }, { value: '30', label: '30 d' }]} />}
           help="Paid, with no connected Sales call. Connected before = got through before the lead came in. Called in the last N days = tried, never got through. No call in the N days = the last try was earlier. Called only after paying = first call came after the payment. Never called = no Sales call at all.">
           <HBars colorful data={bars(pnc)} valueLabel="Leads" onClick={(x) => pickBar(`Paid, not connected: ${x}`, 'pnc', x)} />
         </ChartCard>
-        <ChartCard title="Missed calls from leads" tone="tone-red" subtitle={`${fmtInt(missed.reduce((s, r) => s + r.value, 0))} calls from leads went unanswered. How soon Sales called back.`} {...common} rows={missed} height={5 * 28 + 16}>
+        <ChartCard title="Missed calls from leads" tone="tone-red" subtitle={`${fmtInt(missed.reduce((s, r) => s + r.value, 0))} calls from leads went unanswered. How soon Sales called back.`} {...commonRest} rows={missed} height={5 * 28 + 16}>
           <HBars colorful data={bars(missed)} valueLabel="Missed calls" onClick={(x) => pickBar(`Missed call: ${x}`, 'missed', x)} />
         </ChartCard>
       </div>
 
-      <ChartCard title="Unanswered, never followed up" tone="tone-amber" isTable fitContent rows={d?.unanswered ?? []} columns={UNANS_COLS} height={200} {...common}
+      <ChartCard title="Unanswered, never followed up" tone="tone-amber" isTable fitContent rows={d?.unanswered ?? []} columns={UNANS_COLS} height={200} {...commonRest}
         subtitle="Calls nobody followed up, by touch point. Click a row to filter."
         help="Never reached = called, but nothing connected. Not answered = no pickup, and no connect later. Missed = the lead called, nobody picked up, and no call back.">
         <DataTable rows={d?.unanswered ?? []} columns={UNANS_COLS} compact maxHeight="100%" initialSort={{ id: 'never_reached', desc: true }}
@@ -500,12 +514,12 @@ export default function Calls() {
       </ChartCard>
 
       <ChartCard title="Best time to call" tone="tone-violet" subtitle={`Connect % of outgoing calls, by day and hour (${pctR(k?.out_calls ? (100 * (k.out_conn ?? 0)) / k.out_calls : null)} overall). Per call, so lower than Leads connected. Blank = under 20 calls.`} {...common}
-        rows={d?.heat ?? []} height={260} fitContent>
+        rows={d?.heat ?? []} height={260} fitContent {...commonRest}>
         <Heatmap rows={DOW} cols={HOURS} rowLabel="Day" colLabel="Hour" get={(r, c) => heatGet(r, c)} format={(v) => `${v}%`} onClick={(r, c) => pickBar(`Called on ${r} at ${c}:00`, 'heat', `${DOW.indexOf(r) + 1}|${c}`)}
           colText={(c) => `${c}:00`} cellTitle={(r, c, v) => `${r} ${c}:00 · ${v == null ? 'too few calls' : `${v}% connected`} · ${fmtInt(heat.get(`${r}|${c}`)?.calls ?? 0)} calls`} />
       </ChartCard>
 
-      <ChartCard title="Calls per day" tone="tone-green" subtitle="Calls, answered calls and sales each day. Click a day to zoom in." {...common} rows={d?.daily ?? []} height={260}>
+      <ChartCard title="Calls per day" tone="tone-green" subtitle="Calls, answered calls and sales each day. Click a day to zoom in." {...commonRest} rows={d?.daily ?? []} height={260}>
         <DailyLines data={(d?.daily ?? []).map((r) => ({ ...r, d: r.d.slice(5) }))} xKey="d"
           lines={[{ key: 'calls', label: 'Calls' }, { key: 'connected', label: 'Connected' }, { key: 'conversions', label: 'Conversions' }]}
           onClick={(x) => { const row = (d?.daily ?? []).find((r) => r.d.slice(5) === x); if (row) set({ preset: 'custom', from: row.d, to: row.d }); }} />

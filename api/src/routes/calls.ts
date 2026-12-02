@@ -278,6 +278,15 @@ async function runCalls(sql: Sql, f: Filters, periods: Periods, q: Record<string
       p AS MATERIALIZED (SELECT p.* FROM p0 p ${focusFt ? sql`LEFT JOIN ft ON ft.lead_id = p.lead_id` : sql``}
         WHERE ${calledCond} AND ${focusCond}),
 `;
+    // (2026-12-02) the page asks in parts: top = the first screen, rest = the cards further down (loaded when scrolled to), compare =
+    // only the Compare rows (that card used to run the whole calculation twice, once per period). No part = everything (lists, exports).
+    const PARTS: Record<string, string[]> = {
+      top: ['kpis', 'reasons', 'by_calls', 'by_connected', 'first_call', 'attempts', 'results', 'by_class', 'call_types'],
+      rest: ['dims', 'talk', 'missed', 'unanswered', 'heat', 'daily', 'paid_no_connect'],
+      compare: ['compare', 'kpis'],   // kpis: the card's Total row
+    };
+    const part = PARTS[q.part ?? ''] ? q.part! : null;
+    const want = (k: string) => !part || PARTS[part]!.includes(k);
     const mainQ = sql<Record<string, unknown>[]>`
       -- (2026-12-02) the lead's first payment rides on the lead step: a separate pa CTE joined back twice made the planner expect 20 million
       -- leads (130k in fact) and pick disk-heavy sorts for every card
@@ -356,38 +365,38 @@ async function runCalls(sql: Sql, f: Filters, periods: Periods, q: Record<string
       -- only after paying sits in 'Called, never connected' as a conversion (user, 2026-11-30: that is wanted).
       tk AS (SELECT p.lead_id FROM p)
       ${drillSel ?? sql`SELECT
-        (SELECT row_to_json(x) FROM (SELECT ${measures(sql, convConnected)}, count(*) FILTER (WHERE p.phone_key IS NULL)::int AS no_phone,
-                                           (SELECT count(*) FROM (SELECT DISTINCT pc.employee_code FROM pc) z)::int AS callers FROM p) x) AS kpis,
-        (SELECT COALESCE(json_agg(x), '[]') FROM (
+        ${want('kpis') ? sql`(SELECT row_to_json(x) FROM (SELECT ${measures(sql, convConnected)}, count(*) FILTER (WHERE p.phone_key IS NULL)::int AS no_phone,
+                                           (SELECT count(*) FROM (SELECT DISTINCT pc.employee_code FROM pc) z)::int AS callers FROM p) x)` : sql`NULL::json`} AS kpis,
+        ${want('reasons') ? sql`(SELECT COALESCE(json_agg(x), '[]') FROM (
            SELECT ${K.reasons} AS key, count(*)::int AS value,
                   round(avg(p.calls)::numeric, 1)::float8 AS avg_calls
-           FROM p WHERE NOT p.paid GROUP BY 1) x) AS reasons,
-        (SELECT COALESCE(json_agg(x), '[]') FROM (
+           FROM p WHERE NOT p.paid GROUP BY 1) x)` : sql`NULL::json`} AS reasons,
+        ${want('by_calls') ? sql`(SELECT COALESCE(json_agg(x), '[]') FROM (
            SELECT ${K.by_calls} AS key,
-                  count(*)::int AS value, count(*) FILTER (WHERE p.converted)::int AS converted, count(*) FILTER (WHERE p.conn > 0)::int AS base FROM p GROUP BY 1) x) AS by_calls,
-        (SELECT COALESCE(json_agg(x), '[]') FROM (
+                  count(*)::int AS value, count(*) FILTER (WHERE p.converted)::int AS converted, count(*) FILTER (WHERE p.conn > 0)::int AS base FROM p GROUP BY 1) x)` : sql`NULL::json`} AS by_calls,
+        ${want('by_connected') ? sql`(SELECT COALESCE(json_agg(x), '[]') FROM (
            SELECT ${K.by_connected} AS key,
-                  count(*)::int AS value, count(*) FILTER (WHERE p.converted)::int AS converted, count(*) FILTER (WHERE p.conn > 0)::int AS base FROM p GROUP BY 1) x) AS by_connected,
-        (SELECT COALESCE(json_agg(x), '[]') FROM (
+                  count(*)::int AS value, count(*) FILTER (WHERE p.converted)::int AS converted, count(*) FILTER (WHERE p.conn > 0)::int AS base FROM p GROUP BY 1) x)` : sql`NULL::json`} AS by_connected,
+        ${want('first_call') ? sql`(SELECT COALESCE(json_agg(x), '[]') FROM (
            SELECT ${K.first_call} AS key,
-                  count(*)::int AS value, count(*) FILTER (WHERE p.converted)::int AS converted, count(*) FILTER (WHERE p.conn > 0)::int AS base FROM p GROUP BY 1) x) AS first_call,
-        (SELECT COALESCE(json_agg(x), '[]') FROM (
+                  count(*)::int AS value, count(*) FILTER (WHERE p.converted)::int AS converted, count(*) FILTER (WHERE p.conn > 0)::int AS base FROM p GROUP BY 1) x)` : sql`NULL::json`} AS first_call,
+        ${want('attempts') ? sql`(SELECT COALESCE(json_agg(x), '[]') FROM (
            SELECT ${K.attempts} AS key, count(*)::int AS value
-           FROM p WHERE p.first_conn_n IS NOT NULL GROUP BY 1) x) AS attempts,
-        (SELECT COALESCE(json_agg(x), '[]') FROM (
+           FROM p WHERE p.first_conn_n IS NOT NULL GROUP BY 1) x)` : sql`NULL::json`} AS attempts,
+        ${want('dims') ? sql`(SELECT COALESCE(json_agg(x), '[]') FROM (
            SELECT ${dimExpr(DIMS[dimBy]!)} AS key, ${dimSplit ? dimExpr(DIMS[dimSplit]!) : sql`NULL::text`} AS sub, ${measures(sql, convConnected)}
            FROM p LEFT JOIN ft ON ft.lead_id = p.lead_id
-           GROUP BY GROUPING SETS ((${dimExpr(DIMS[dimBy]!)})${dimSplit ? sql`, (${dimExpr(DIMS[dimBy]!)}, ${dimExpr(DIMS[dimSplit]!)})` : sql``})) x) AS dims,
-        (SELECT COALESCE(json_agg(x), '[]') FROM (
-           SELECT ${dimExpr(CMP[cmpBy]!)} AS key, ${measures(sql, convConnected)} FROM p LEFT JOIN ft ON ft.lead_id = p.lead_id GROUP BY 1) x) AS compare,
-        (SELECT COALESCE(json_agg(x), '[]') FROM (
+           GROUP BY GROUPING SETS ((${dimExpr(DIMS[dimBy]!)})${dimSplit ? sql`, (${dimExpr(DIMS[dimBy]!)}, ${dimExpr(DIMS[dimSplit]!)})` : sql``})) x)` : sql`NULL::json`} AS dims,
+        ${want('compare') ? sql`(SELECT COALESCE(json_agg(x), '[]') FROM (
+           SELECT ${dimExpr(CMP[cmpBy]!)} AS key, ${measures(sql, convConnected)} FROM p LEFT JOIN ft ON ft.lead_id = p.lead_id GROUP BY 1) x)` : sql`NULL::json`} AS compare,
+        ${want('talk') ? sql`(SELECT COALESCE(json_agg(x), '[]') FROM (
            SELECT ${K.talk} AS key,
-                  count(*)::int AS value, count(*) FILTER (WHERE p.converted)::int AS converted, (sum(p.talk_win) / 3600.0)::float8 AS hours FROM p WHERE p.phone_key IS NOT NULL GROUP BY 1) x) AS talk,
-        (SELECT COALESCE(json_agg(x), '[]') FROM (
+                  count(*)::int AS value, count(*) FILTER (WHERE p.converted)::int AS converted, (sum(p.talk_win) / 3600.0)::float8 AS hours FROM p WHERE p.phone_key IS NOT NULL GROUP BY 1) x)` : sql`NULL::json`} AS talk,
+        ${want('missed') ? sql`(SELECT COALESCE(json_agg(x), '[]') FROM (
            SELECT ${missedKey} AS key, count(*)::int AS value
            FROM pc m ${callBack}
-           WHERE m.call_type IN ${MISSED_T} GROUP BY 1) x) AS missed,
-        (SELECT COALESCE(json_agg(x), '[]') FROM (
+           WHERE m.call_type IN ${MISSED_T} GROUP BY 1) x)` : sql`NULL::json`} AS missed,
+        ${want('unanswered') ? sql`(SELECT COALESCE(json_agg(x), '[]') FROM (
            -- only what was never put right (user, 2026-11-30): an unanswered outgoing call with no connected call after it; a missed / rejected
            -- call from the lead with no outgoing call after it (the called-back ones are in Missed calls from leads)
            -- (2026-12-02) counted per lead first (one row per called lead), then grouped by the credited touch: was every call joined to it (4 s)
@@ -399,29 +408,29 @@ async function runCalls(sql: Sql, f: Filters, periods: Periods, q: Record<string
                         count(*) FILTER (WHERE pc.call_type = 'OUTGOING' AND NOT pc.is_connected AND (lc.last_conn IS NULL OR lc.last_conn < pc.started_at)) AS na,
                         count(*) FILTER (WHERE pc.call_type IN ('MISSED', 'REJECTED', 'BLOCKED') AND (lc.last_out IS NULL OR lc.last_out < pc.started_at)) AS ms
                  FROM pc LEFT JOIN lc ON lc.phone_key = pc.phone_key GROUP BY pc.lead_id) u
-           JOIN p ON p.lead_id = u.lead_id LEFT JOIN ft ON ft.lead_id = u.lead_id GROUP BY 1) x) AS unanswered,
-        (SELECT COALESCE(json_agg(x), '[]') FROM (
+           JOIN p ON p.lead_id = u.lead_id LEFT JOIN ft ON ft.lead_id = u.lead_id GROUP BY 1) x)` : sql`NULL::json`} AS unanswered,
+        ${want('heat') ? sql`(SELECT COALESCE(json_agg(x), '[]') FROM (
            SELECT extract(isodow FROM pc.started_at AT TIME ZONE 'Asia/Kolkata')::int AS dow, extract(hour FROM pc.started_at AT TIME ZONE 'Asia/Kolkata')::int AS hour,
                   count(*)::int AS calls, count(*) FILTER (WHERE pc.is_connected)::int AS connected
-           FROM pc WHERE pc.call_type = 'OUTGOING' GROUP BY 1, 2) x) AS heat,
-        (SELECT COALESCE(json_agg(x ORDER BY x.d), '[]') FROM (
+           FROM pc WHERE pc.call_type = 'OUTGOING' GROUP BY 1, 2) x)` : sql`NULL::json`} AS heat,
+        ${want('daily') ? sql`(SELECT COALESCE(json_agg(x ORDER BY x.d), '[]') FROM (
            SELECT gs.day::date::text AS d, COALESCE(cc.calls, 0)::int AS calls, COALESCE(cc.connected, 0)::int AS connected, COALESCE(cv.conversions, 0)::int AS conversions
            FROM generate_series(${p.from}::date, LEAST(${p.to}::date, ${today}::date), interval '1 day') AS gs(day)
            LEFT JOIN (SELECT (pc.started_at AT TIME ZONE 'Asia/Kolkata')::date AS d, count(*) AS calls, count(*) FILTER (WHERE pc.is_connected) AS connected FROM pc GROUP BY 1) cc ON cc.d = gs.day::date
-           LEFT JOIN (SELECT p.first_pay AS d, count(*) AS conversions FROM p WHERE p.converted GROUP BY 1) cv ON cv.d = gs.day::date) x) AS daily,
-        (SELECT COALESCE(json_agg(x), '[]') FROM (
+           LEFT JOIN (SELECT p.first_pay AS d, count(*) AS conversions FROM p WHERE p.converted GROUP BY 1) cv ON cv.d = gs.day::date) x)` : sql`NULL::json`} AS daily,
+        ${want('results') ? sql`(SELECT COALESCE(json_agg(x), '[]') FROM (
            SELECT ${resultKey} AS key,
-                  count(*)::int AS value FROM pc GROUP BY 1) x) AS results,
-        (SELECT COALESCE(json_agg(x), '[]') FROM (
+                  count(*)::int AS value FROM pc GROUP BY 1) x)` : sql`NULL::json`} AS results,
+        ${want('by_class') ? sql`(SELECT COALESCE(json_agg(x), '[]') FROM (
            SELECT COALESCE(p.class_group, '(no class)') AS key, COALESCE(sum(p.calls), 0)::int AS value, COALESCE(sum(p.conn_calls), 0)::int AS connected
-           FROM p GROUP BY 1) x) AS by_class,
-        -- #3 calls by type
+           FROM p GROUP BY 1) x)` : sql`NULL::json`} AS by_class,
+        ${want('call_types') ? sql`-- #3 calls by type
         (SELECT row_to_json(x) FROM (SELECT count(*) FILTER (WHERE pc.call_type = 'OUTGOING')::int AS outgoing, count(*) FILTER (WHERE pc.call_type = 'INCOMING')::int AS incoming,
-                                            count(*) FILTER (WHERE pc.call_type IN ('MISSED', 'REJECTED', 'BLOCKED'))::int AS missed FROM pc) x) AS call_types,
-        -- #7 leads that paid without a connected call
+                                            count(*) FILTER (WHERE pc.call_type IN ('MISSED', 'REJECTED', 'BLOCKED'))::int AS missed FROM pc) x)` : sql`NULL::json`} AS call_types,
+        ${want('paid_no_connect') ? sql`-- #7 leads that paid without a connected call
         (SELECT COALESCE(json_agg(x), '[]') FROM (
            SELECT ${K.pnc} AS key, count(*)::int AS value
-           FROM p WHERE p.paid AND p.conn = 0 GROUP BY 1) x) AS paid_no_connect`}`;
+           FROM p WHERE p.paid AND p.conn = 0 GROUP BY 1) x)` : sql`NULL::json`} AS paid_no_connect`}`;
     // diagnosis on the preview only (SEQ_TIMING=1 build): ?explain=1 returns the plan instead of the answer
     if (q.explain === '1' && (globalThis as { __seqTiming?: boolean }).__seqTiming) {
       const plan = await sql<{ "QUERY PLAN": string }[]>`EXPLAIN (ANALYZE, FORMAT TEXT) ${mainQ}`;
@@ -433,20 +442,23 @@ async function runCalls(sql: Sql, f: Filters, periods: Periods, q: Record<string
     // base = connected leads of the band (talk card: all its leads)
     type B = { key: string; value: number; converted?: number; base?: number };
     const conv = (rows: B[]) => rows.map((r) => ({ ...r, base: r.base ?? r.value, secondary: r.converted !== undefined ? pctFit(r.converted, r.base ?? r.value) : undefined }));
-    const k = shape(row!.kpis as M);
-    const dims = (row!.dims as (M & { key: string; sub: string | null })[]).map(shape);
+    const has = (v: unknown) => v !== null && v !== undefined;
+    const k = has(row!.kpis) ? shape(row!.kpis as M) : null;
+    const dims = has(row!.dims) ? (row!.dims as (M & { key: string; sub: string | null })[]).map(shape) : null;
     return {
-      period: p, basis: callBasis ? 'call' : touch ? 'touch' : 'created', payment_period: pp,
-      kpis: { ...k, no_phone: (row!.kpis as { no_phone: number }).no_phone, callers: (row!.kpis as { callers: number }).callers },
-      reasons: row!.reasons, by_calls: conv(row!.by_calls as B[]), by_connected: conv(row!.by_connected as B[]), first_call: conv(row!.first_call as B[]),
-      attempts: row!.attempts, talk: conv(row!.talk as B[]), missed: row!.missed, results: row!.results,
-      by_class: (row!.by_class as { key: string; value: number; connected: number }[]).map((r) => ({ ...r, secondary: pct(r.connected, r.value) })),
-      unanswered: (row!.unanswered as { key: string; calls: number; not_answered: number; missed: number }[]).map((r) => ({ ...r, not_answered_pct: pct(r.not_answered, r.calls) })),
-      heat: row!.heat, daily: row!.daily,
-      dims: { by: dimBy, split: dimSplit, rows: dims.filter((r) => r.sub === null).map((r) => ({ ...r, children: dims.filter((x) => x.sub !== null && x.key === r.key).map((x) => ({ ...x, key: x.sub! })) })) },
-      compare: { by: cmpBy, rows: (row!.compare as (M & { key: string })[]).map(shape) },
+      period: p, basis: callBasis ? 'call' : touch ? 'touch' : 'created', payment_period: pp, part: part ?? 'all',
+      kpis: k ? { ...k, no_phone: (row!.kpis as { no_phone: number }).no_phone, callers: (row!.kpis as { callers: number }).callers } : undefined,
+      reasons: row!.reasons ?? undefined,
+      by_calls: has(row!.by_calls) ? conv(row!.by_calls as B[]) : undefined, by_connected: has(row!.by_connected) ? conv(row!.by_connected as B[]) : undefined,
+      first_call: has(row!.first_call) ? conv(row!.first_call as B[]) : undefined,
+      attempts: row!.attempts ?? undefined, talk: has(row!.talk) ? conv(row!.talk as B[]) : undefined, missed: row!.missed ?? undefined, results: row!.results ?? undefined,
+      by_class: has(row!.by_class) ? (row!.by_class as { key: string; value: number; connected: number }[]).map((r) => ({ ...r, secondary: pct(r.connected, r.value) })) : undefined,
+      unanswered: has(row!.unanswered) ? (row!.unanswered as { key: string; calls: number; not_answered: number; missed: number }[]).map((r) => ({ ...r, not_answered_pct: pct(r.not_answered, r.calls) })) : undefined,
+      heat: row!.heat ?? undefined, daily: row!.daily ?? undefined,
+      dims: dims ? { by: dimBy, split: dimSplit, rows: dims!.filter((r) => r.sub === null).map((r) => ({ ...r, children: dims!.filter((x) => x.sub !== null && x.key === r.key).map((x) => ({ ...x, key: x.sub! })) })) } : undefined,
+      compare: has(row!.compare) ? { by: cmpBy, rows: (row!.compare as (M & { key: string })[]).map(shape) } : undefined,
       effort_rule: { calls: effCalls, connected: effConn }, conv_on: convConnected ? 'connected' : 'all', talk_days: talkDays, recent_days: recentDays,
-      call_types: row!.call_types, paid_no_connect: row!.paid_no_connect,
+      call_types: row!.call_types ?? undefined, paid_no_connect: row!.paid_no_connect ?? undefined,
       definitions: {
         calls: callBasis
           ? 'Sales calls in the dates, matched to leads by number. A lead comes in at its first call.'
