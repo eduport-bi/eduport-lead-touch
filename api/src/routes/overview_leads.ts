@@ -33,7 +33,7 @@ const COLS = [
   'class_raw', 'class_group', 'district', 'city', 'owner_name', 'best_ic_status', 'lm_reason', 'is_duplicate',
   'touches_in_window', 'n_touches_all', 'first_touch_in_window', 'last_touch_in_window', 'last_touch_any', 'days_since_last_touch', 'touch_points', 'sources', 'staff',
   'tab_converted', 'first_touch_point', 'last_any_touch_point', 'last_touch_point', 'converted_first', 'converted', 'converted_at', 'last_payment_date', 'revenue', 'courses', 'sf_is_converted', 'sf_touch_count',
-  'stage_since', 'touches_after_stage', 'calls', 'first_call_at', 'last_call_at', 'last_call_reason', 'last_call_status',
+  'stage_since', 'touches_after_stage', 'calls', 'first_call_at', 'last_call_at', 'last_call_reason',
   'payments_in_range', 'fee_received', 'proposed_fee',
 ];
 
@@ -222,7 +222,7 @@ function leadQuery(sql: Sql, f: Filters, periods: { current: Period }, q: Record
            x.sf_is_converted, x.sf_touch_count,
            ss.stage_since::text AS stage_since,
            (SELECT count(*)::int FROM analytics.mv_touch_flat t3 WHERE t3.lead_id = pg.lead_id AND t3.touch_at > ss.stage_since) AS touches_after_stage,
-           lc.calls, lc.first_call_at::text AS first_call_at, lc.last_call_at::text AS last_call_at, lc.last_reason AS last_call_reason, lc.last_call_status,
+           lc.calls, lc.first_call_at::text AS first_call_at, lc.last_call_at::text AS last_call_at, lc.last_reason AS last_call_reason,
            fp.payments_in_range, fp.fee_received, fp.proposed_fee,
            pg.total_rows
     FROM pg

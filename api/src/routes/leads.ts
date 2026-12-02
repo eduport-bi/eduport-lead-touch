@@ -226,7 +226,7 @@ leads.get('/leads/:id{[a-zA-Z0-9]+}', (c) =>
                      LEFT JOIN app.core_batch b ON b.id = vp.batch_id
                      WHERE vp.phone_key = ${pk} ORDER BY vp.payment_date, vp.payment_id LIMIT 100`,
       // per-lead call summary (salesforce.lead_calls, reduced from the Salesforce call log since May 2026)
-      sql<Rec[]>`SELECT c.calls, c.first_call_at::text AS first_call_at, c.last_call_at::text AS last_call_at, c.last_reason, c.last_comment, c.last_call_status, c.last_subject, u.name AS last_owner
+      sql<Rec[]>`SELECT c.calls, c.first_call_at::text AS first_call_at, c.last_call_at::text AS last_call_at, c.last_reason, c.last_comment, c.last_subject, u.name AS last_owner
                  FROM salesforce.lead_calls c LEFT JOIN salesforce."user" u ON u.id = c.last_owner_id WHERE c.lead_id = ${id}`,
       // other leads of the same person: on this number, or on any other number of the app / Ujra accounts that carry this number
       // (alternative number, Ujra numbers). matched_on says which number; converted is per lead's own number.

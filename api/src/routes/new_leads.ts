@@ -206,8 +206,8 @@ const COLS = [
   'lead_id', 'lead_name', 'eps_id', 'first_name', 'last_name', 'mobile', 'email', 'lead_created_date', 'lead_source', 'lead_stage', 'lead_type', 'priority',
   'class_raw', 'class_group', 'district', 'city', 'owner_name', 'best_ic_status', 'lm_reason', 'is_duplicate',
   'n_touches_all', 'first_touch_any', 'last_touch_any', 'days_since_last_touch', 'touch_points',
-  'converted', 'converted_at', 'last_payment_date', 'revenue', 'courses', 'sf_is_converted', 'sf_touch_count',
-  'calls', 'first_call_at', 'last_call_at', 'last_call_reason', 'last_call_status',
+  'converted_at', 'last_payment_date', 'revenue', 'courses', 'sf_is_converted', 'sf_touch_count',
+  'calls', 'first_call_at', 'last_call_at', 'last_call_reason',
 ];
 
 /** list / summary WHERE */
@@ -247,7 +247,7 @@ function leadQuery(sql: Sql, f: Filters, p: Period, q: Record<string, string>, p
            floor(EXTRACT(epoch FROM now() - pg.last_touch_any) / 86400)::int AS days_since_last_touch, pg.touch_points,
            (pg.payer_user_id IS NOT NULL) AS converted, pg.first_payment_date::text AS converted_at, pg.last_payment_date::text AS last_payment_date,
            pg.revenue::float8 AS revenue, pg.courses,
-           lc.calls, lc.first_call_at::text AS first_call_at, lc.last_call_at::text AS last_call_at, lc.last_reason AS last_call_reason, lc.last_call_status,
+           lc.calls, lc.first_call_at::text AS first_call_at, lc.last_call_at::text AS last_call_at, lc.last_reason AS last_call_reason,
            pg.total_rows
     FROM (${inner}) pg
     LEFT JOIN salesforce.lead_calls lc ON lc.lead_id = pg.lead_id

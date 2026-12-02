@@ -85,7 +85,6 @@ export function LeadDrawer({ leadId, onClose }: { leadId: string; onClose: () =>
                       <Fact k="First call" v={fmtDateTime(d.call_summary.first_call_at as string)} />
                       <Fact k="Called by" v={(d.call_summary.last_owner as string) ?? '–'} />
                       <Fact k="Last reason" v={(d.call_summary.last_reason as string) ?? '–'} />
-                      <Fact k="Call status" v={(d.call_summary.last_call_status as string) ?? '–'} />
                     </dl>
                     <div className="mt-3"><dt className="text-[10px] uppercase tracking-wide text-ink-3">Executive's comment on the last call</dt>
                       <dd className="mt-1 whitespace-pre-wrap rounded-lg border border-line bg-surface px-3 py-2 text-[13px] text-ink">{(d.call_summary.last_comment as string) || '–'}</dd></div>
