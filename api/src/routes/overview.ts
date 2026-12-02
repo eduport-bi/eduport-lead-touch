@@ -387,13 +387,13 @@ overview.get('/overview', (c) =>
       // leads parked in a closed stage that were touched AGAIN after entering it (stage moment from the Salesforce history log)
       want('stage_react') ? sql<{ stage: string; total: number; reactivated: number }[]>`
         WITH r AS (
-          SELECT t.lead_id, max(t.lead_stage) AS stage, max(t.lead_created_date)::timestamptz AS created,
-                 max(x.last_touch_at) AS last_touch   -- the lead's all-time last touch, precomputed (analytics.mv_lead_last_touch, sql/044)
-          FROM analytics.mv_touch_flat t LEFT JOIN analytics.mv_lead_last_touch x ON x.lead_id = t.lead_id
+          SELECT t.lead_id, max(t.lead_stage) AS stage
+          FROM analytics.mv_touch_flat t
           WHERE ${w} AND t.lead_stage IN ('Not Willing Now', 'Disqualified', 'P2 Completed') GROUP BY t.lead_id)   -- lost stages (Not Connected is not lost, 2026-11-27)
-        SELECT r.stage, count(*)::int AS total,
-               count(*) FILTER (WHERE r.last_touch > COALESCE(ls.changed_at, GREATEST(r.created, '2026-03-01 00:00:00+00'::timestamptz)))::int AS reactivated
-        FROM r LEFT JOIN salesforce.lead_stage ls ON ls.lead_id = r.lead_id AND ls.stage = r.stage
+        -- (2026-12-02) the stage-since moment and the all-time last touch are precomputed per lead (analytics.mv_lead_decision: lm_since =
+        -- the Salesforce history moment of the current stage, else creation / 1 Mar 2026; last_touch from mv_lead_last_touch)
+        SELECT r.stage, count(*)::int AS total, count(*) FILTER (WHERE dd.last_touch > dd.lm_since)::int AS reactivated
+        FROM r LEFT JOIN analytics.mv_lead_decision dd ON dd.lead_id = r.lead_id
         GROUP BY r.stage ORDER BY reactivated DESC` : none(),
       want('lm_reason') ? card('lm_reason') : none(),
       // New leads: every Salesforce lead created inside the window (most have no touch yet, so this reads the lead view, not the touch table).
@@ -454,8 +454,8 @@ overview.get('/overview', (c) =>
           FROM analytics.v_payment_all hp
           WHERE hp.payment_method = 0 AND hp.deleted = false AND hp.is_success = true AND hp.payment_success = true
             AND hp.payment_date BETWEEN ${feeWin.from} AND ${feeWin.to}
-            AND EXISTS (SELECT 1 FROM analytics.mv_user_phone up JOIN analytics.mv_lead_lite m ON m.phone_key = up.phone_key AND m.phone_valid
-                        JOIN lk ON lk.lead_id = m.lead_id WHERE up.user_id = hp.user_id)),
+            -- (2026-12-02) account -> lead precomputed (analytics.mv_user_lead, sql/072): one lookup per payment instead of ~32k
+            AND EXISTS (SELECT 1 FROM analytics.mv_user_lead ul JOIN lk ON lk.lead_id = ul.lead_id WHERE ul.user_id = hp.user_id)),
         enr AS (
           SELECT DISTINCT ON (COALESCE(enrollment_id::text, 'p' || id::text)) enrollment_id, enrollment_fee, enrollment_discount
           FROM pay ORDER BY COALESCE(enrollment_id::text, 'p' || id::text))

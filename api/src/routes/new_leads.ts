@@ -108,14 +108,14 @@ export function yetRows(sql: Sql, f: Filters, p: Period, days: number): Frag {
   return sql`
     SELECT x.lead_id, x.stage,
            (x.anchor <= (now() AT TIME ZONE 'Asia/Kolkata')::date - ${days}::int
-            AND NOT EXISTS (SELECT 1 FROM unnest(lc.call_days) AS cd WHERE cd >= x.anchor)
+            AND NOT COALESCE(lcd.last_call_day >= x.anchor, false)   -- (2026-12-02) a call on/after the anchor = the last call day is on/after it (sql/072)
             AND (x.stage IN ('New', 'Converted') OR NOT COALESCE(dd.lm_since >= (x.anchor::timestamp AT TIME ZONE 'Asia/Kolkata'), false))
             AND (x.stage = 'Converted' OR NOT EXISTS (SELECT 1 FROM analytics.mv_ic_decision i WHERE i.lead_id = x.lead_id AND i.status <> 'New' AND i.ic_since >= (x.anchor::timestamp AT TIME ZONE 'Asia/Kolkata')))) AS yet
     FROM (SELECT l.lead_id, l.lead_stage AS stage, ${anchor} AS anchor
           FROM analytics.mv_lead_lite l
           ${touch ? sql`LEFT JOIN (SELECT t.lead_id, max(t.touch_date) AS last_touch FROM analytics.mv_touch_flat t WHERE t.touch_date BETWEEN ${p.from} AND ${p.to} GROUP BY 1) ft ON ft.lead_id = l.lead_id` : sql``}
           WHERE ${newLeadWhere(sql, f, p, touch ? { scope: 'union' } : {})}) x
-    LEFT JOIN salesforce.lead_calls lc ON lc.lead_id = x.lead_id
+    LEFT JOIN analytics.mv_lead_last_call_day lcd ON lcd.lead_id = x.lead_id
     LEFT JOIN analytics.mv_lead_decision dd ON dd.lead_id = x.lead_id`;
 }
 
