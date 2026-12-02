@@ -121,18 +121,21 @@ export function warmUrls(): string[] {
   const monthStart = `${todayIst.slice(0, 7)}-01`;
   const lastStart = ymd(new Date(Date.UTC(Number(todayIst.slice(0, 4)), Number(todayIst.slice(5, 7)) - 2, 1)));
   const lastEnd = ymd(new Date(Date.UTC(Number(todayIst.slice(0, 4)), Number(todayIst.slice(5, 7)) - 1, 0)));
-  for (const eff of ['eff_calls=3&eff_conn=0', 'eff_calls=off&eff_conn=30']) {
-    urls.push(callsQ(base('created'), eff),
-      callsQ(`from=${lastStart}&to=${lastEnd}&basis=created&compare=none&preset=custom`, eff), callsQ(`from=${monthStart}&to=${todayIst}&basis=created&compare=none&preset=custom`, eff));
-  }
+  // trimmed 2026-12-02 (memory on the 1 GB database): the Sales team's rule only for the default dates; the Compare pair only for the page's
+  // default rule (3 calls, any connect)
+  urls.push(callsQ(base('created'), 'eff_calls=3&eff_conn=0'), callsQ(base('created'), 'eff_calls=off&eff_conn=30'),
+    callsQ(`from=${lastStart}&to=${lastEnd}&basis=created&compare=none&preset=custom`, 'eff_calls=3&eff_conn=0'),
+    callsQ(`from=${monthStart}&to=${todayIst}&basis=created&compare=none&preset=custom`, 'eff_calls=3&eff_conn=0'));
   urls.push(`/api/calls/activity?${base('created')}&act_by=action`);
   // the other short presets (2026-11-28): an uncached view costs 5-12 s on the Micro database, and answers stay cached until the next
   // sync, so the first visitor of the day no longer pays for Yesterday / Last 7 / Last 90 days / This month / Last month. Last 30 days
   // (above) first. This financial year is left out: one view costs tens of seconds.
   const today = ymd(nowIst);
-  for (const preset of ['7d', 'yesterday', 'mtd', 'lastm', '90d']) {
+  // trimmed 2026-12-02 (memory on the 1 GB database, two stalls that day): Created basis only, and no Last 90 days. A Touch-basis or 90-day
+  // view costs 15-80 s each and was computed after every sync whether or not anyone opened it; it is now computed on its first visit
+  for (const preset of ['7d', 'yesterday', 'mtd', 'lastm']) {
     const [pf, pt] = presetRange(preset, today);
-    for (const basis of ['created', 'touch'] as const) {
+    for (const basis of ['created'] as const) {
       const b = `from=${pf}&to=${pt}&basis=${basis}&compare=none`;
       urls.push(`/api/overview?${b}&part=top&yet_days=5`, `/api/overview?${b}&part=rest`, `/api/converted?${b}&pm=all&part=main`, `/api/converted?${b}&pm=all&part=slow`);
     }
