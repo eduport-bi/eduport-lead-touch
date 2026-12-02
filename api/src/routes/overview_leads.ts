@@ -4,7 +4,7 @@ import type { AppEnv, Role } from '../env';
 import { handle, intParam, maskEmail, maskName, maskPhone, csvStream, sortAnyColumn } from '../http';
 import { parseFilters, resolvePeriods, icCourseIn, type Filters, type Frag, type Period } from '../filters';
 import { flatWhere, FLAT_COLS, convCond, convAfterCond, convBeforeCond, tatBucket, activityBucket, activityDays, appOnlyQuick } from './overview';
-import { paymentPeriod, blendedCallCols, blendedCallJoins } from '../filters';
+import { paymentPeriod, blendedCallCols, blendedCallJoins, blendedCallKey, CALL_SORT_KEYS } from '../filters';
 
 /**
  * Drill-down for the Overview: the leads behind any KPI, bar, donut slice or table row.
@@ -26,6 +26,7 @@ const SORTABLE: Record<string, string> = {
   lead_name: 'lead_name', created_date: 'lead_created_date', lead_stage: 'lead_stage', class_raw: 'class_raw', lead_source: 'lead_source',
   owner_name: 'owner_name', touches_in_window: 'touches_in_window', n_touches_all: 'n_touches_all', last_touch_in_window: 'last_touch_in_window',
   converted_at: 'converted_at', last_payment_date: 'last_payment_date', revenue: 'revenue', district: 'district',
+  calls: 'calls', first_call_at: 'first_call_at', last_call_at: 'last_call_at',
 };
 
 const COLS = [
@@ -193,6 +194,7 @@ function leadQuery(sql: Sql, f: Filters, periods: { current: Period }, q: Record
   const { metric, sel, pick, having } = selection(sql, f, periods, q);
   const sortCol = SORTABLE[q.sort ?? ''] ?? (metric.startsWith('stale') ? 'last_touch_in_window' : 'touches_in_window');
   const dir = q.dir === 'asc' ? sql`ASC NULLS LAST` : sql`DESC NULLS LAST`;
+  const callSort = CALL_SORT_KEYS.has(sortCol) ? (sortCol as 'calls' | 'first_call_at' | 'last_call_at') : null;
   return sql<Rec[]>`
     WITH sel AS (
       SELECT t.lead_id, count(*)::int AS touches_in_window, max(t.n_touches_all)::int AS n_touches_all,
@@ -205,9 +207,11 @@ function leadQuery(sql: Sql, f: Filters, periods: { current: Period }, q: Record
       GROUP BY t.lead_id
       HAVING ${having}
     ),
+    -- (2026-12-02) a sort on a call column: only that value for every lead of sel (_k), then the page (was: every column for every lead)
     pg AS (
-      SELECT sel.*, count(*) OVER ()::int AS total_rows FROM sel
-      ORDER BY ${sql(sortCol)} ${dir}, lead_id
+      SELECT s.*, count(*) OVER ()::int AS total_rows
+      FROM ${callSort ? sql`(SELECT sel.*, ${blendedCallKey(sql, callSort)} AS _k FROM sel ${blendedCallJoins(sql, sql`sel.lead_id`)}) s` : sql`sel s`}
+      ORDER BY ${callSort ? sql`_k` : sql(sortCol)} ${dir}, lead_id
       ${page ? sql`LIMIT ${page.limit} OFFSET ${page.offset}` : sql``}
     )
     SELECT pg.lead_id, pg.lead_name,
@@ -254,7 +258,7 @@ function leadQuery(sql: Sql, f: Filters, periods: { current: Period }, q: Record
              max(t.app_user_id)::int AS eps_id
       FROM analytics.mv_touch_flat t WHERE t.lead_id = pg.lead_id AND ${sel}
     ) x ON true
-    ORDER BY pg.${sql(sortCol)} ${dir}, pg.lead_id`;
+    ORDER BY ${callSort ? sql`pg._k` : sql`pg.${sql(sortCol)}`} ${dir}, pg.lead_id`;
 }
 
 overviewLeads.get('/overview/leads', (c) =>

@@ -2,7 +2,7 @@ import { Hono } from 'hono';
 import type { Sql } from 'postgres';
 import type { AppEnv, Role } from '../env';
 import { handle, intParam, maskEmail, maskName, maskPhone, csvStream, sortAnyColumn } from '../http';
-import { parseFilters, resolvePeriods, paymentPeriod, inList, andAll, isLeadDim, LEAD_DIMS, LIST_KEYS, icCourseIn, boughtBases, classPaid, classPopulation, classMatchKeep, foundationCond, blendedCallCols, blendedCallJoins, type Filters, type Frag, type Period } from '../filters';
+import { parseFilters, resolvePeriods, paymentPeriod, inList, andAll, isLeadDim, LEAD_DIMS, LIST_KEYS, icCourseIn, boughtBases, classPaid, classPopulation, classMatchKeep, foundationCond, blendedCallCols, blendedCallJoins, blendedCallKey, type Filters, type Frag, type Period } from '../filters';
 import { FLAT_COLS } from './overview';
 
 /**
@@ -199,6 +199,7 @@ function maskRow(r: Rec, role: Role): Rec {
 const SORTABLE: Record<string, string> = {
   created_date: 'created_at', lead_name: 'lead_name', lead_stage: 'lead_stage', class_raw: 'class_raw', lead_source: 'lead_source', owner_name: 'owner_name', district: 'district',
   n_touches_all: 'n_touches_all', last_touch_any: 'last_touch_any', converted_at: 'first_payment_date', last_payment_date: 'last_payment_date', revenue: 'revenue',
+  calls: 'calls', first_call_at: 'first_call_at', last_call_at: 'last_call_at',
 };
 /** sort columns that live on the lead itself: page first, enrich the page only */
 const LEAD_SORT = new Set(['created_at', 'lead_name', 'lead_stage', 'class_raw', 'lead_source', 'owner_name', 'district']);
@@ -224,6 +225,8 @@ function leadQuery(sql: Sql, f: Filters, p: Period, q: Record<string, string>, p
     SELECT l.lead_id, l.lead_name, l.first_name, l.last_name, l.mobile, l.email, l.phone_key, l.created_at, l.created_date, l.lead_stage, l.class_raw, l.class_group,
            l.lead_source, l.lead_type, l.priority, l.owner_name, l.district, l.city, l.lm_reason, l.best_ic_status, l.is_duplicate, l.sf_is_converted, l.sf_touch_count
     FROM analytics.v_lead_lite l WHERE ${where}`;
+  const pmSrc = sql`SELECT DISTINCT ON (up.phone_key) up.phone_key, m.user_id, m.first_payment_date, m.last_payment_date, m.revenue, m.courses
+               FROM analytics.mv_user_phone up JOIN analytics.mv_payer m ON m.user_id = up.user_id ORDER BY up.phone_key, m.last_payment_date DESC`;
   // touches (all dates) + the latest payer account on the phone
   const enrich = (src: Frag) => sql`
     SELECT s.*, ta.n_touches_all, ta.first_touch_any, ta.last_touch_any, ta.touch_points, ta.eps_id,
@@ -232,13 +235,31 @@ function leadQuery(sql: Sql, f: Filters, p: Period, q: Record<string, string>, p
     LEFT JOIN LATERAL (SELECT count(*)::int AS n_touches_all, min(t.touch_at) AS first_touch_any, max(t.touch_at) AS last_touch_any,
                               string_agg(DISTINCT t.touch_point, ', ') AS touch_points, max(t.app_user_id)::int AS eps_id
                        FROM analytics.mv_touch_flat t WHERE t.lead_id = s.lead_id) ta ON true
-    LEFT JOIN (SELECT DISTINCT ON (up.phone_key) up.phone_key, m.user_id, m.first_payment_date, m.last_payment_date, m.revenue, m.courses
-               FROM analytics.mv_user_phone up JOIN analytics.mv_payer m ON m.user_id = up.user_id ORDER BY up.phone_key, m.last_payment_date DESC) pm ON pm.phone_key = s.phone_key`;
+    LEFT JOIN (${pmSrc}) pm ON pm.phone_key = s.phone_key`;
   const paged = (src: Frag) => sql`
     SELECT s.*, count(*) OVER ()::int AS total_rows FROM (${src}) s
     ORDER BY ${sql(sortCol)} ${dir}, lead_id
     ${page ? sql`LIMIT ${page.limit} OFFSET ${page.offset}` : sql``}`;
-  const inner = LEAD_SORT.has(sortCol) ? enrich(paged(base)) : paged(enrich(base));
+  // (2026-12-02) a sort on a worked-out column: only THAT value for every lead (_k), then the page, then the other columns for the page only
+  // (was: every column for every lead, 6-28 s on a 30-day list)
+  const keyed: Record<string, { k: Frag; join: Frag }> = {
+    calls: { k: blendedCallKey(sql, 'calls'), join: blendedCallJoins(sql, sql`b.lead_id`) },
+    first_call_at: { k: blendedCallKey(sql, 'first_call_at'), join: blendedCallJoins(sql, sql`b.lead_id`) },
+    last_call_at: { k: blendedCallKey(sql, 'last_call_at'), join: blendedCallJoins(sql, sql`b.lead_id`) },
+    n_touches_all: { k: sql`(SELECT count(*)::int FROM analytics.mv_touch_flat t WHERE t.lead_id = b.lead_id)`, join: sql`` },
+    last_touch_any: { k: sql`(SELECT max(t.touch_at) FROM analytics.mv_touch_flat t WHERE t.lead_id = b.lead_id)`, join: sql`` },
+    first_payment_date: { k: sql`pm.first_payment_date`, join: sql`LEFT JOIN (${pmSrc}) pm ON pm.phone_key = b.phone_key` },
+    last_payment_date: { k: sql`pm.last_payment_date`, join: sql`LEFT JOIN (${pmSrc}) pm ON pm.phone_key = b.phone_key` },
+    revenue: { k: sql`pm.revenue`, join: sql`LEFT JOIN (${pmSrc}) pm ON pm.phone_key = b.phone_key` },
+  };
+  const kk = LEAD_SORT.has(sortCol) ? undefined : keyed[sortCol];
+  const pagedK = (src: Frag) => sql`
+    SELECT s.*, count(*) OVER ()::int AS total_rows FROM (${src}) s
+    ORDER BY _k ${dir}, lead_id
+    ${page ? sql`LIMIT ${page.limit} OFFSET ${page.offset}` : sql``}`;
+  const inner = LEAD_SORT.has(sortCol) ? enrich(paged(base))
+    : kk ? enrich(pagedK(sql`SELECT b.*, ${kk.k} AS _k FROM (${base}) b ${kk.join}`))
+    : paged(enrich(base));
   return sql<Rec[]>`
     SELECT pg.lead_id, pg.lead_name,
            COALESCE(pg.eps_id, pg.payer_user_id, (SELECT min(up.user_id) FROM analytics.mv_user_phone up WHERE up.phone_key = pg.phone_key))::int AS eps_id, pg.first_name, pg.last_name, pg.mobile, pg.email,
@@ -252,7 +273,7 @@ function leadQuery(sql: Sql, f: Filters, p: Period, q: Record<string, string>, p
            pg.total_rows
     FROM (${inner}) pg
     ${blendedCallJoins(sql, sql`pg.lead_id`)}
-    ORDER BY pg.${sql(sortCol)} ${dir}, pg.lead_id`;
+    ORDER BY ${kk ? sql`pg._k` : sql`pg.${sql(sortCol)}`} ${dir}, pg.lead_id`;
 }
 
 newLeads.get('/overview/new_leads', (c) =>

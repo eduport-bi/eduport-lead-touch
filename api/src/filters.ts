@@ -348,14 +348,18 @@ export function canUseDailyMv(f: Filters): boolean {
 /** (2026-12-02) the lead lists' call columns: Callyzer from its first call (16 Oct 2026; Sales staff, matched on the lead's phone) and the
  *  calls logged in Salesforce before that (user, 2 Dec 2026). `lc` = salesforce.lead_calls, `cz` = the lead's Callyzer history, `czs` = its
  *  since / upto. Salesforce keeps call dates, not counts per date, so a lead also called after 16 Oct has its earlier calls counted by day. */
-export function blendedCallCols(sql: Sql): Frag {
+export function blendedCallKey(sql: Sql, key: 'calls' | 'first_call_at' | 'last_call_at'): Frag {
   // no Callyzer call and no Salesforce call before 16 Oct: '–' (NULL), not 0
-  return sql`NULLIF(COALESCE(cz.calls, 0) + COALESCE(CASE WHEN lc.last_call_at < czs.since THEN lc.calls
-                                                   WHEN lc.first_call_at < czs.since THEN (SELECT count(*)::int FROM unnest(lc.call_days) AS d WHERE d < (czs.since AT TIME ZONE 'Asia/Kolkata')::date) END, 0), 0) AS calls,
-         LEAST(cz.first_call, CASE WHEN lc.first_call_at < czs.since THEN lc.first_call_at END)::text AS first_call_at,
-         COALESCE(cz.last_call, CASE WHEN lc.last_call_at < czs.since THEN lc.last_call_at END)::text AS last_call_at,
-         lc.last_reason AS last_call_reason`;
+  if (key === 'calls') return sql`NULLIF(COALESCE(cz.calls, 0) + COALESCE(CASE WHEN lc.last_call_at < czs.since THEN lc.calls
+                                                   WHEN lc.first_call_at < czs.since THEN (SELECT count(*)::int FROM unnest(lc.call_days) AS d WHERE d < (czs.since AT TIME ZONE 'Asia/Kolkata')::date) END, 0), 0)`;
+  if (key === 'first_call_at') return sql`LEAST(cz.first_call, CASE WHEN lc.first_call_at < czs.since THEN lc.first_call_at END)`;
+  return sql`COALESCE(cz.last_call, CASE WHEN lc.last_call_at < czs.since THEN lc.last_call_at END)`;
 }
+export function blendedCallCols(sql: Sql): Frag {
+  return sql`${blendedCallKey(sql, 'calls')} AS calls, ${blendedCallKey(sql, 'first_call_at')}::text AS first_call_at,
+         ${blendedCallKey(sql, 'last_call_at')}::text AS last_call_at, lc.last_reason AS last_call_reason`;
+}
+export const CALL_SORT_KEYS = new Set(['calls', 'first_call_at', 'last_call_at']);
 /** the joins blendedCallCols needs, for a row with lead id `leadRef` */
 export function blendedCallJoins(sql: Sql, leadRef: Frag): Frag {
   return sql`LEFT JOIN salesforce.lead_calls lc ON lc.lead_id = ${leadRef}
