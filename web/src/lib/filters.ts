@@ -3,7 +3,7 @@ import { titleCase } from './format';
  * Global filter state = the URL search params (sticky via localStorage,
  * shareable via link). Every page reads `params` and passes it to the API.
  */
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import { authCall } from './auth';
 
@@ -136,7 +136,7 @@ export function toApiParams(f: FilterState): Record<string, string> {
   return o;
 }
 
-export function useFilters() {
+function useCommittedFilters() {
   const [sp, setSp] = useSearchParams();
 
   // sticky: on a bare URL apply the browser's last filter set
@@ -170,6 +170,63 @@ export function useFilters() {
   const applyQuery = useCallback((q: string) => setSp(new URLSearchParams(q), { replace: false }), [setSp]);
 
   const params = useMemo(() => toApiParams(f), [f]);
-  const activeCount = Object.values(f.lists).filter((v) => v?.length).length + Object.values(f.flags).filter(Boolean).length + (f.paid ? 1 : 0) + (f.converted ? 1 : 0) + (f.pay ? 1 : 0) + (f.classMatch ? 1 : 0);
+  const activeCount = countActive(f);
   return { f, set, setList, toggleValue, clearAll, params, activeCount, currentQuery, applyQuery };
+}
+
+const countActive = (f: FilterState) => Object.values(f.lists).filter((v) => v?.length).length + Object.values(f.flags).filter(Boolean).length + (f.paid ? 1 : 0) + (f.converted ? 1 : 0) + (f.pay ? 1 : 0) + (f.classMatch ? 1 : 0);
+
+// ---------------------------------------------------------------- Apply button (user, 2026-12-02)
+// Every click in the filter pane used to recalculate the whole tab at once (3 classes ticked = 3 calculations of 8-30 s). Inside the pane,
+// changes now collect in a draft; the pages keep the applied filters until Apply. One Apply = one calculation for every change together.
+type FilterPatch = Partial<FilterState> | ((prev: FilterState) => FilterState);
+type FiltersApi = ReturnType<typeof useCommittedFilters>;
+export type FilterDraftApi = FiltersApi & {
+  /** how many pending changes (dates count once) */
+  pending: number;
+  apply: () => void; discard: () => void;
+  /** apply the pending changes plus this one now (date presets, the basis switch: one click each) */
+  setNow: (patch: Partial<FilterState>) => void;
+};
+const DraftCtx = createContext<FilterDraftApi | null>(null);
+export const FilterDraftProvider = DraftCtx.Provider;
+
+/** the applied filters on the pages; inside the filter pane (FilterDraftProvider) the pane's draft */
+export function useFilters(): FiltersApi {
+  const draft = useContext(DraftCtx);
+  const committed = useCommittedFilters();
+  return draft ?? committed;
+}
+
+/** what differs between the applied filters and the draft, one count per changed setting */
+function countChanges(a: FilterState, b: FilterState): number {
+  let n = 0;
+  if (a.from !== b.from || a.to !== b.to || a.preset !== b.preset) n++;
+  for (const k of ['basis', 'compare', 'converted', 'dups', 'paid', 'classOn', 'classMatch'] as const) if (a[k] !== b[k]) n++;
+  if (a.pay !== b.pay || (b.pay && (a.pfrom !== b.pfrom || a.pto !== b.pto))) n++;
+  const same = (x?: string[], y?: string[]) => JSON.stringify((x ?? []).slice().sort()) === JSON.stringify((y ?? []).slice().sort());
+  for (const k of new Set([...Object.keys(a.lists), ...Object.keys(b.lists)])) if (!same(a.lists[k as ListDim], b.lists[k as ListDim])) n++;
+  for (const k of new Set([...Object.keys(a.flags), ...Object.keys(b.flags)])) if ((a.flags as Record<string, string | undefined>)[k] !== (b.flags as Record<string, string | undefined>)[k]) n++;
+  return n;
+}
+
+export function useFilterDraft(): FilterDraftApi {
+  const c = useCommittedFilters();
+  const [draft, setDraft] = useState<FilterState | null>(null);
+  // anything applied from outside the pane (a chart click, a saved view, the browser's back button) starts the draft afresh
+  useEffect(() => { setDraft(null); }, [c.currentQuery]);
+  const cf = c.f;
+  const set = useCallback((patch: FilterPatch) => setDraft((d) => { const cur = d ?? cf; return typeof patch === 'function' ? patch(cur) : { ...cur, ...patch }; }), [cf]);
+  const setList = useCallback((dim: ListDim, values: string[]) => set((p) => ({ ...p, lists: { ...p.lists, [dim]: values.length ? values : undefined } })), [set]);
+  const toggleValue = useCallback((dim: ListDim, value: string) => set((p) => {
+    const cur = p.lists[dim] ?? []; const nxt = cur.includes(value) ? cur.filter((v) => v !== value) : [...cur, value];
+    return { ...p, lists: { ...p.lists, [dim]: nxt.length ? nxt : undefined } };
+  }), [set]);
+  const clearAll = useCallback(() => set((p) => ({ ...p, lists: {}, flags: {}, paid: undefined, converted: false, pay: false, classMatch: false })), [set]);
+  const f = draft ?? cf;
+  const pending = draft ? countChanges(cf, draft) : 0;
+  const apply = useCallback(() => { if (draft && countChanges(cf, draft)) c.set(draft); setDraft(null); }, [draft, cf, c]);
+  const discard = useCallback(() => setDraft(null), []);
+  const setNow = useCallback((patch: Partial<FilterState>) => { c.set((cur) => ({ ...(draft ?? cur), ...patch })); setDraft(null); }, [draft, c]);
+  return { ...c, f, set, setList, toggleValue, clearAll, activeCount: countActive(f), pending, apply, discard, setNow };
 }

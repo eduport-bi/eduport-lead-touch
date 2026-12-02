@@ -1,7 +1,7 @@
-import { clearFocus, removeFocus, setCallFilters, useCallFilters, useFocus } from '../lib/callFilters';
+import { clearFocus, removeFocus, setCallFilters, useCallFilters, useFocus, type CallFilters } from '../lib/callFilters';
 import { titleCase } from '../lib/format';
 import { useState, type MouseEvent, type ReactNode } from 'react';
-import { DIM_LABEL, FILTER_MENU, PRESETS, useFilters, type Basis, type ListDim } from '../lib/filters';
+import { DIM_LABEL, FILTER_MENU, FilterDraftProvider, PRESETS, useFilterDraft, type Basis, type FilterState, type ListDim } from '../lib/filters';
 import { Icon, Popover, Toggle } from './ui';
 import { MultiSelect } from './MultiSelect';
 import { FilterViews, SaveView } from './FilterViews';
@@ -45,13 +45,29 @@ function Seg<T extends string>({ value, onChange, options, stretch, tight }: { v
 const valueText = (v: string[]) => (v.length === 0 ? 'All' : v.length <= 2 ? v.join(', ') : `${v.length} selected`);
 
 export function FilterBar({ mode }: { mode?: 'payment' | 'calls' } = {}) {
-  const { f, set, setList, clearAll: clearFilters, activeCount: filterCount } = useFilters();
-  // Lead Call Analytics: bar and row picks count as filters here, and ✕ clears them too (user, 2026-12-01)
+  // Apply button (user, 2026-12-02): the pane edits a draft; the page recalculates once, on Apply. Date presets and the basis switch apply at once.
+  const d = useFilterDraft();
+  const { f, set, setList, clearAll: clearFilters, activeCount: filterCount } = d;
+  // Lead Call Analytics: bar and row picks count as filters here, and ✕ clears them too (user, 2026-12-01); with Apply, the clearing waits too
   const focus = useFocus();
-  const shownFocus = mode === 'calls' ? focus : [];
+  const [dropFocus, setDropFocus] = useState(false);
+  const shownFocus = mode === 'calls' && !dropFocus ? focus : [];
   const activeCount = filterCount + shownFocus.length;
-  const clearAll = () => { clearFilters(); clearFocus(); };
-  const cf = useCallFilters();
+  const clearAll = () => { clearFilters(); if (mode === 'calls' && focus.length) setDropFocus(true); };
+  const cfLive = useCallFilters();
+  const [cfDraft, setCfDraft] = useState<Partial<CallFilters>>({});
+  const cf: CallFilters = { ...cfLive, ...cfDraft };
+  const setCf = (p: Partial<CallFilters>) => setCfDraft((x) => ({ ...x, ...p }));
+  const cfPending = (Object.keys(cfDraft) as (keyof CallFilters)[]).filter((k) => cfDraft[k] !== cfLive[k]).length;
+  const pending = d.pending + cfPending + (dropFocus ? 1 : 0);
+  const applyAll = (fPatch?: Partial<FilterState>, cfPatch?: Partial<CallFilters>) => {
+    const cfAll = { ...cfDraft, ...cfPatch };
+    if (fPatch) d.setNow(fPatch); else d.apply();
+    if (Object.keys(cfAll).length) setCallFilters(cfAll);
+    if (dropFocus) clearFocus();
+    setCfDraft({}); setDropFocus(false);
+  };
+  const discardAll = () => { d.discard(); setCfDraft({}); setDropFocus(false); };
   const [openDim, setOpenDim] = useState<ListDim | null>(null);
 
   const chips: { label: string; onRemove: () => void }[] = [];
@@ -97,6 +113,7 @@ export function FilterBar({ mode }: { mode?: 'payment' | 'calls' } = {}) {
 
   const row = mode === 'payment' ? 'contents' : 'flex flex-wrap gap-1.5';
   return (
+    <FilterDraftProvider value={d}>
     <div className="relative z-30 mb-4 rounded-xl border border-accent/15 bg-accent/5 p-1.5 shadow-card">
       {/* Labelled boxes (user layout, 2026-11-26): label on top, value below, all the same height; + and ✕ at the right.
           Rows: Overview etc. = dates, payment date, class | the pickers, views, default. Converted = one row. Each row is full. */}
@@ -112,9 +129,9 @@ export function FilterBar({ mode }: { mode?: 'payment' | 'calls' } = {}) {
               <span className="h-5 w-px shrink-0 bg-line" />
               {mode === 'calls'
                 // Lead Call Analytics (2026-11-28): a third basis, the call date = every call dated in the range
-                ? <Seg<Basis | 'call'> tight value={cf.basis === 'call' ? 'call' : f.basis} onChange={(b) => { if (b === 'call') setCallFilters({ basis: 'call' }); else { setCallFilters({ basis: 'lead' }); set({ basis: b }); } }}
+                ? <Seg<Basis | 'call'> tight value={cf.basis === 'call' ? 'call' : f.basis} onChange={(b) => { if (b === 'call') applyAll(undefined, { basis: 'call' }); else applyAll({ basis: b }, { basis: 'lead' }); }}
                     options={[{ value: 'created', label: 'Created', title: 'Leads created in the range, with their calls since creation' }, { value: 'touch', label: 'Touch', title: 'Leads touched in the range, with their calls since the touch' }, { value: 'call', label: 'Call', title: 'Every call dated in the range, whatever the lead' }]} />
-                : <Seg<Basis> value={f.basis} onChange={(basis) => set({ basis })}
+                : <Seg<Basis> value={f.basis} onChange={(basis) => applyAll({ basis })}
                 options={[{ value: 'created', label: 'Created', title: 'Dates are the lead created date: leads created in the range (with all their touches)' }, { value: 'touch', label: 'Touch', title: 'Dates are the touch date: touches dated in the range' }]} />}
             </>)}>
               {(close) => (
@@ -123,7 +140,7 @@ export function FilterBar({ mode }: { mode?: 'payment' | 'calls' } = {}) {
                   <div className="grid grid-cols-3 gap-1.5">
                     {PRESETS.map((p) => (
                       <button key={p.key} type="button" title={p.key === 'custom' ? 'Pick your own From and To dates below' : p.label}
-                        onClick={() => { if (p.key === 'custom') { set({ preset: 'custom' }); return; } const [from, to] = p.range(); set({ preset: p.key, from, to }); close(); }}
+                        onClick={() => { if (p.key === 'custom') { set({ preset: 'custom' }); return; } const [from, to] = p.range(); applyAll({ preset: p.key, from, to }); close(); }}
                         className={`truncate rounded-md border px-2.5 py-1.5 text-left text-[13px] ${f.preset === p.key ? 'border-accent/60 text-ink' : 'border-line text-ink-2 hover:border-accent/40 hover:text-ink'}`}>{titleCase(p.label.replace(' (Apr-Mar)', ''))}</button>
                     ))}
                   </div>
@@ -151,13 +168,13 @@ export function FilterBar({ mode }: { mode?: 'payment' | 'calls' } = {}) {
             {cf.basis !== 'call' && <Cell label="Leads" active={cf.called !== 'all'}>
               {/* a drop-down, not four buttons (2026-11-30): the calls page fits its filters on two rows */}
               <select className="h-6 w-full min-w-0 cursor-pointer bg-transparent text-[13px] outline-none" value={cf.called} title="Which leads count: all, called since they came in, never called, or connected"
-                onChange={(e) => setCallFilters({ called: e.target.value as typeof cf.called })}>
+                onChange={(e) => setCf({ called: e.target.value as typeof cf.called })}>
                 <option value="all">All</option><option value="called">Called</option><option value="not_called">Not Called</option><option value="connected">Connected</option>
               </select>
             </Cell>}
             <Cell label="Call type" active={cf.callType !== 'all'}>
               <select className="h-6 w-full min-w-0 cursor-pointer bg-transparent text-[13px] outline-none" value={cf.callType} title="Which calls count"
-                onChange={(e) => setCallFilters({ callType: e.target.value as typeof cf.callType })}>
+                onChange={(e) => setCf({ callType: e.target.value as typeof cf.callType })}>
                 <option value="all">All</option><option value="outgoing">Outgoing</option><option value="incoming">Incoming</option><option value="missed">Missed</option>
               </select>
             </Cell>
@@ -198,13 +215,13 @@ export function FilterBar({ mode }: { mode?: 'payment' | 'calls' } = {}) {
               <Cell label={<span className="normal-case"><span className="uppercase">Enough effort</span> = {[cf.effCalls === 'off' ? null : `${cf.effCalls}+ calls`, cf.effConn === 'off' && cf.effCalls !== 'off' ? null : `a connect${cf.effConn === '30' ? ' of 30 s+' : cf.effConn === '120' ? ' of 2 min+' : ''}`].filter(Boolean).join(' or ')}</span>}
                 active={cf.effCalls !== '3' || cf.effConn !== 'any'}>
                 <span className="shrink-0 text-[11px] text-ink-3">Calls</span>
-                <Seg tight value={cf.effCalls} onChange={(effCalls) => setCallFilters(effCalls === 'off' && cf.effConn === 'off' ? { effCalls, effConn: 'any' } : { effCalls })} options={[
+                <Seg tight value={cf.effCalls} onChange={(effCalls) => setCf(effCalls === 'off' && cf.effConn === 'off' ? { effCalls, effConn: 'any' } : { effCalls })} options={[
                   { value: '2', label: '2+' }, { value: '3', label: '3+' }, { value: '4', label: '4+' }, { value: '5', label: '5+' },
                   { value: 'off', label: 'Any', title: 'the number of calls does not count: only the connected call below' },
                 ]} />
                 <span className="h-5 w-px shrink-0 bg-line" />
                 <span className="shrink-0 text-[11px] text-ink-3">or connected</span>
-                <Seg<'any' | '30' | '120' | 'off'> tight value={cf.effConn} onChange={(effConn) => setCallFilters({ effConn })} options={([
+                <Seg<'any' | '30' | '120' | 'off'> tight value={cf.effConn} onChange={(effConn) => setCf({ effConn })} options={([
                   { value: 'any', label: 'Any', title: 'any connected call counts as enough' }, { value: '30', label: '30 s+', title: 'a connected call of 30 seconds or more' },
                   { value: '120', label: '2 min+', title: 'a connected call of 2 minutes or more' }, { value: 'off', label: 'No', title: 'connecting does not count; only the number of calls' },
                 ] as { value: 'any' | '30' | '120' | 'off'; label: string; title: string }[]).filter((o) => !(o.value === 'off' && cf.effCalls === 'off'))} />
@@ -250,6 +267,16 @@ export function FilterBar({ mode }: { mode?: 'payment' | 'calls' } = {}) {
         </div>
       </div>
 
+      {pending > 0 && (
+        <div className="mt-2 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-accent/50 bg-surface px-2.5 py-1.5 text-[13px]">
+          <span className="text-ink-2">{pending} change{pending > 1 ? 's' : ''} not applied. The page still shows the earlier filters.</span>
+          <span className="flex gap-1.5">
+            <button type="button" className="btn" onClick={discardAll}>Discard</button>
+            <button type="button" className="btn btn-primary" onClick={() => applyAll()}>Apply</button>
+          </span>
+        </div>
+      )}
+
       {(chips.length > 0 || shownFocus.length > 0) && (
         <div className="mt-2 flex flex-wrap gap-1">
           {shownFocus.map((x) => (
@@ -287,5 +314,6 @@ export function FilterBar({ mode }: { mode?: 'payment' | 'calls' } = {}) {
         </div>
       )}
     </div>
+    </FilterDraftProvider>
   );
 }
