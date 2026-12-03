@@ -102,7 +102,8 @@ async function refreshViews(env: Env) {
 // Worker itself so the answers sit in the cache before the first visitor arrives. Sequential on purpose: the
 // database is the bottleneck, and when the data version has not changed every request is a cache hit anyway.
 const ymd = (d: Date) => d.toISOString().slice(0, 10);
-export function warmUrls(): string[] {
+/** core = the default views of every page (always first); more = the other short presets (after the most-opened views, 2026-12-03) */
+export function warmUrls(): { core: string[]; more: string[] } {
   const nowIst = new Date(Date.now() + 5.5 * 3600 * 1000);
   // the default Last 30 days view: the 30 days before today (2026-11-27: today is left out, as in Metabase)
   const to = ymd(new Date(nowIst.getTime() - 86400 * 1000)); const from = ymd(new Date(nowIst.getTime() - 30 * 86400 * 1000));
@@ -133,16 +134,17 @@ export function warmUrls(): string[] {
   // sync, so the first visitor of the day no longer pays for Yesterday / Last 7 / Last 90 days / This month / Last month. Last 30 days
   // (above) first. This financial year is left out: one view costs tens of seconds.
   const today = ymd(nowIst);
+  const more: string[] = [];
   // trimmed 2026-12-02 (memory on the 1 GB database, two stalls that day): Created basis only, and no Last 90 days. A Touch-basis or 90-day
   // view costs 15-80 s each and was computed after every sync whether or not anyone opened it; it is now computed on its first visit
   for (const preset of ['7d', 'yesterday', 'mtd', 'lastm']) {
     const [pf, pt] = presetRange(preset, today);
     for (const basis of ['created'] as const) {
       const b = `from=${pf}&to=${pt}&basis=${basis}&compare=none`;
-      urls.push(`/api/overview?${b}&part=top&yet_days=5`, `/api/overview?${b}&part=rest`, `/api/converted?${b}&pm=all&part=main`, `/api/converted?${b}&pm=all&part=slow`);
+      more.push(`/api/overview?${b}&part=top&yet_days=5`, `/api/overview?${b}&part=rest`, `/api/converted?${b}&pm=all&part=main`, `/api/converted?${b}&pm=all&part=slow`);
     }
   }
-  return urls;
+  return { core: urls, more };
 }
 
 type FetchCtx = Parameters<typeof app.fetch>[2];
@@ -151,7 +153,24 @@ type WarmRole = 'analyst' | 'bde';
  *  views that user lands on - so the first visit after a sync or a deploy is warm for them as well. A set saved by a bde account is warmed
  *  as that role (masked answers are cached apart from full ones). */
 export async function warmTargets(env: Env, ctx: FetchCtx): Promise<{ url: string; role: WarmRole }[]> {
-  const out: { url: string; role: WarmRole }[] = warmUrls().map((url) => ({ url, role: 'analyst' }));
+  // (2026-12-03) order = what fills the MAX_WARM places first: the pages' default views, then the views people opened most (they used
+  // to come last and were cut by the cap: 12 openings of Last 90 days on 3 Dec were never pre-calculated), then the other presets and
+  // the saved filter views
+  const { core, more } = warmUrls();
+  const out: { url: string; role: WarmRole }[] = core.map((url) => ({ url, role: 'analyst' }));
+  const after: { url: string; role: WarmRole }[] = more.map((url) => ({ url, role: 'analyst' }));
+  try {
+    const used = await withSql(env, ctx ?? { waitUntil: () => undefined }, async (sql) => {
+      await sql`DELETE FROM app_auth.view_usage WHERE day < current_date - 30`;   // keep a month
+      return sql<{ path: string; query: string; role: string }[]>`
+        SELECT u.path, u.query, u.role FROM app_auth.view_usage u WHERE u.day >= current_date - 7
+        GROUP BY 1, 2, 3 ORDER BY sum(u.hits) DESC LIMIT 60`;
+    });
+    for (const r of used) out.push({ url: usageToUrl(r.path, r.query), role: r.role === 'bde' ? 'bde' : 'analyst' });
+  } catch (e) {
+    console.error('warm: view usage not read', e instanceof Error ? e.message : e);
+  }
+  out.push(...after);
   try {
     const rows: { query: string; role: string | null }[] = await withSql(env, ctx ?? { waitUntil: () => undefined }, (sql) => sql<{ query: string; role: string | null }[]>`
       -- named filter views (sql/053): warmed as the owner's role; a shared view also as a full-access role, for the team. The single saved
@@ -169,19 +188,7 @@ export async function warmTargets(env: Env, ctx: FetchCtx): Promise<{ url: strin
   } catch (e) {
     console.error('warm: saved filter sets not read', e instanceof Error ? e.message : e);
   }
-  // (2026-12-02) then the views people opened most in the last 7 days (app_auth.view_usage, sql/073), so their first visit after a sync
-  // is instant too. Capped: one refresh run may make at most ~50 sub-requests on the free Workers plan, so the list stays at MAX_WARM.
-  try {
-    const used = await withSql(env, ctx ?? { waitUntil: () => undefined }, async (sql) => {
-      await sql`DELETE FROM app_auth.view_usage WHERE day < current_date - 30`;   // keep a month
-      return sql<{ path: string; query: string; role: string }[]>`
-        SELECT u.path, u.query, u.role FROM app_auth.view_usage u WHERE u.day >= current_date - 7
-        GROUP BY 1, 2, 3 ORDER BY sum(u.hits) DESC LIMIT 60`;
-    });
-    for (const r of used) out.push({ url: usageToUrl(r.path, r.query), role: r.role === 'bde' ? 'bde' : 'analyst' });
-  } catch (e) {
-    console.error('warm: view usage not read', e instanceof Error ? e.message : e);
-  }
+  // Capped: one refresh run may make at most ~50 sub-requests on the free Workers plan, so the list stays at MAX_WARM.
   const seen = new Set<string>();
   return out.filter((t) => { const k = `${t.role} ${t.url}`; if (seen.has(k)) return false; seen.add(k); return true; }).slice(0, MAX_WARM);
 }

@@ -219,18 +219,19 @@ export function FilterBar({ mode }: { mode?: 'payment' | 'calls' } = {}) {
           {/* two rows on the calls page (2026-11-30): Enough effort sits with the lead pickers */}
           {mode === 'calls' && <>
               {/* the Enough effort rule (2026-11-30): N calls made, or a connected call of at least this long */}
-              <Cell label={<span className="normal-case"><span className="uppercase">Enough effort</span> = {[cf.effCalls === 'off' ? null : `${cf.effCalls}+ calls`, cf.effConn === 'off' && cf.effCalls !== 'off' ? null : `a connect${cf.effConn === '30' ? ' of 30 s+' : cf.effConn === '120' ? ' of 2 min+' : ''}`].filter(Boolean).join(' or ')}</span>}
-                active={cf.effCalls !== '3' || cf.effConn !== 'any'}>
-                <span className="shrink-0 text-[11px] text-ink-3">Calls</span>
+              {/* plain labels (user, 2026-12-03: "No" read as a value): Off = that half of the rule is not used. No Reset: there is no standard
+                  rule, each viewer sets their own (user, 2026-12-03) */}
+              <Cell label={<span className="normal-case"><span className="uppercase">Enough effort</span> = {[cf.effCalls === 'off' ? null : `${cf.effCalls}+ calls`, cf.effConn === 'off' && cf.effCalls !== 'off' ? null : `${cf.effConn === '30' ? 'a connect of 30 s+' : cf.effConn === '120' ? 'a connect of 2 min+' : 'any connect'}`].filter(Boolean).join(' or ')}</span>}>
+                <span className="shrink-0 text-[11px] text-ink-3">Calls made</span>
                 <Seg tight value={cf.effCalls} onChange={(effCalls) => setCf(effCalls === 'off' && cf.effConn === 'off' ? { effCalls, effConn: 'any' } : { effCalls })} options={[
                   { value: '2', label: '2+' }, { value: '3', label: '3+' }, { value: '4', label: '4+' }, { value: '5', label: '5+' },
-                  { value: 'off', label: 'Any', title: 'the number of calls does not count: only the connected call below' },
+                  { value: 'off', label: 'Off', title: 'the number of calls is not used: only a connected call counts' },
                 ]} />
                 <span className="h-5 w-px shrink-0 bg-line" />
-                <span className="shrink-0 text-[11px] text-ink-3">or connected</span>
+                <span className="shrink-0 text-[11px] text-ink-3">or a connect of</span>
                 <Seg<'any' | '30' | '120' | 'off'> tight value={cf.effConn} onChange={(effConn) => setCf({ effConn })} options={([
                   { value: 'any', label: 'Any', title: 'any connected call counts as enough' }, { value: '30', label: '30 s+', title: 'a connected call of 30 seconds or more' },
-                  { value: '120', label: '2 min+', title: 'a connected call of 2 minutes or more' }, { value: 'off', label: 'No', title: 'connecting does not count; only the number of calls' },
+                  { value: '120', label: '2 min+', title: 'a connected call of 2 minutes or more' }, { value: 'off', label: 'Off', title: 'connecting is not used: only the number of calls counts' },
                 ] as { value: 'any' | '30' | '120' | 'off'; label: string; title: string }[]).filter((o) => !(o.value === 'off' && cf.effCalls === 'off'))} />
               </Cell>
             </>}

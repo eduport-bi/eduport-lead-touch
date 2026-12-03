@@ -3,7 +3,7 @@ import { DRAFT_PAGES } from '../components/AppShell';
 import { ChartCard } from '../components/ChartCard';
 import { DataTable, type Col } from '../components/DataTable';
 import { KpiTile } from '../components/KpiTile';
-import { DailyLines, HBars, Heatmap } from '../charts';
+import { DailyLines, HBars, Heatmap, VBars } from '../charts';
 import { CardSearch, Icon, Note, PageHeader, Segmented } from '../components/ui';
 import { useApi } from '../lib/api';
 import { toggleFocus, useCallFilters, useFocus } from '../lib/callFilters';
@@ -31,7 +31,7 @@ type CallsResponse = {
   kpis: MRow & { no_phone: number; callers: number };
   reasons: { key: string; value: number; avg_calls: number }[];
   by_calls: Band[]; by_connected: Band[]; first_call: Band[]; attempts: Band[]; talk: (Band & { hours: number })[]; missed: Band[]; results: Band[];
-  by_class: (Band & { connected: number })[];
+  by_class: (Band & { connected: number; outgoing?: number; incoming?: number; missed?: number })[];
   unanswered: { key: string; never_reached: number; not_answered: number; missed: number }[];
   heat: { dow: number; hour: number; calls: number; connected: number }[];
   daily: { d: string; calls: number; connected: number; conversions: number }[];
@@ -48,8 +48,8 @@ const ORDER: Record<string, string[]> = {
   by_connected: ['0 connected', '1 connected', '2–3 connected', '4+ connected'],
   first_call: ['Within 1 h', '1–6 h', '6–24 h', '1–3 days', '3+ days', 'Never called'],
   attempts: ['1st call', '2nd call', '3rd call', '4–5 calls', '6+ calls'],
-  talk: ['No calls', 'No calls in those days', 'Called only after paying', 'Called, never connected', 'No connect in those days', 'Under 2 min', '2–10 min', '10–30 min', '30 min +'],
-  missed: ['Called back within 1 h', 'Called back in 1–24 h', 'Called back after a day', 'Never called back'],
+  talk: ['No calls in those days', 'Called, none connected', 'Under 2 min', '2–10 min', '10–30 min', '30 min +'],
+  missed: ['Called back within 1 h', 'Called back in 1–24 h', 'Called back after 24 h', 'Never called back'],
   results: ['Outgoing · connected', 'Outgoing · not connected', 'Incoming', 'Missed'],
   reasons: ['Never called', 'Called, not enough effort', 'Enough effort, never connected', 'Enough effort, connected'],
   pnc: ['Connected before these dates', 'Called in the last 3 days, never connected', 'Called in the last 7 days, never connected', 'Called in the last 14 days, never connected', 'Called in the last 30 days, never connected', 'No call in the 3 days before paying', 'No call in the 7 days before paying', 'No call in the 14 days before paying', 'No call in the 30 days before paying', 'Called only after paying', 'Never called'],
@@ -73,32 +73,37 @@ const num1 = (v: unknown) => (v == null ? '–' : String(v));
 const decs = (v: number) => Math.min(4, Math.max(1, (String(v).split('.')[1] ?? '').length));
 const pct2 = (v: unknown) => (v == null ? '–' : fmtPct(v as number, decs(v as number)));
 const pct2n = (v: number) => fmtPct(v, decs(v));
-const NEVER_DEF = 'Never reached = called, but no call ever connected. Each lead once.';
+const NEVER_DEF = 'Never connected = called, but not one call connected, either way. Each lead once.';
 const pill = (v: unknown) => { if (v == null) return '–'; const n = v as number; return <span className={`rounded-full px-2 py-0.5 text-[11px] font-semibold ${n >= 50 ? 'bg-emerald-100 text-emerald-800' : n >= 30 ? 'bg-amber-100 text-amber-800' : 'bg-red-100 text-red-800'}`}>{fmtPct(n, 0)}</span>; };
 /** every measure: label, how it shows, what it means, which way is better (the Compare table lists them all) */
+// title = the column's note: one plain line, shown on hover (user, 2026-12-03)
 const METRICS: { key: keyof MRow; header: string; render?: (v: unknown) => React.ReactNode; title: string; higherBetter: boolean }[] = [
-  { key: 'leads', header: 'Leads', title: 'leads in the filters', higherBetter: true },
-  { key: 'called_pct', header: 'Called %', render: pctR, title: 'leads with at least one Sales call', higherBetter: true },
-  { key: 'calls', header: 'Calls', title: 'Sales calls on those leads', higherBetter: true },
-  { key: 'calls_per_lead', header: 'Calls per called lead', render: num1, title: 'calls ÷ leads called', higherBetter: true },
-  { key: 'connected_pct', header: 'Connected %', render: pctR, title: 'leads with a connected call ÷ leads called', higherBetter: true },
-  { key: 'talk_h', header: 'Talk time (h)', title: 'connected seconds added up', higherBetter: true },
-  { key: 'avg_talk_min', header: 'Avg talk (min)', render: num1, title: 'talk time ÷ connected calls', higherBetter: true },
-  { key: 'effort_pct', header: 'Enough effort %', render: pill, title: 'the Enough effort rule in the filter pane', higherBetter: true },
-  { key: 'converted', header: 'Converted', title: 'first valid payment on or after the lead came in', higherBetter: true },
-  { key: 'conv_pct', header: 'Conv % of connected', render: pct2, title: 'converted ÷ connected leads', higherBetter: true },
-  { key: 'calls_before_avg', header: 'Avg connected calls before conversion', render: num1, title: 'connected calls up to the payment day ÷ converted leads', higherBetter: false },
-  { key: 'first_call_h', header: 'Hours to first call', render: num1, title: 'median, leads called at least once', higherBetter: false },
-  { key: 'missed', header: 'Missed calls', title: 'incoming calls from the leads not picked up', higherBetter: false },
-  { key: 'not_answered_pct', header: 'Not answered %', render: pctR, title: 'outgoing calls that did not connect', higherBetter: false },
+  { key: 'leads', header: 'Leads', title: 'Leads in the filters. Each lead once.', higherBetter: true },
+  { key: 'called_pct', header: 'Called %', render: pctR, title: 'Share of leads with at least one Sales call.', higherBetter: true },
+  { key: 'calls', header: 'Calls', title: 'Sales calls with these leads, both ways.', higherBetter: true },
+  { key: 'calls_per_lead', header: 'Calls per called lead', render: num1, title: 'Calls ÷ leads called.', higherBetter: true },
+  { key: 'connected_pct', header: 'Connected %', render: pctR, title: 'Leads with a connected call ÷ leads called.', higherBetter: true },
+  { key: 'talk_h', header: 'Talk time (h)', title: 'Connected time, added up. Converted leads: up to the payment day.', higherBetter: true },
+  { key: 'avg_talk_min', header: 'Avg talk (min)', render: num1, title: 'Talk time ÷ connected calls.', higherBetter: true },
+  { key: 'effort_pct', header: 'Enough effort %', render: pill, title: 'Share of leads that meet the Enough effort rule (filter pane).', higherBetter: true },
+  { key: 'converted', header: 'Converted', title: 'Paid on or after the day the lead came in, with a connected call.', higherBetter: true },
+  { key: 'conv_pct', header: 'Conv % of connected', render: pct2, title: 'Converted ÷ connected leads.', higherBetter: true },
+  { key: 'calls_before_avg', header: 'Avg connected calls, 7 days before paying', render: num1, title: 'Connected calls on the payment day and the 7 days before it ÷ converted leads. Any date.', higherBetter: false },
+  { key: 'first_call_h', header: 'Hours to first call', render: num1, title: 'Median wait from coming in to the first Sales call.', higherBetter: false },
+  { key: 'missed', header: 'Missed calls', title: 'Calls from leads nobody picked up.', higherBetter: false },
+  { key: 'not_answered_pct', header: 'Not answered %', render: pctR, title: 'Outgoing calls that did not connect.', higherBetter: false },
 ];
-const nameCol = (header = ''): Col<MRow> => ({ key: 'key', header, render: (v) => <span className="block min-w-[8rem] max-w-[16rem] whitespace-normal leading-snug">{String(v)}</span> });
-const colsFor = (keys: (keyof MRow)[], first = ''): Col<MRow>[] => [
-  nameCol(first), ...keys.map((k, i) => { const m = METRICS.find((x) => x.key === k)!; return { key: k, header: m.header, bar: i === 0, render: m.render } as Col<MRow>; }),
+// Compare leaves out the missed and not-answered measures (user, 2026-12-03)
+const CMP_METRICS = METRICS.filter((m) => m.key !== 'missed' && m.key !== 'not_answered_pct');
+const nameCol = (header = '', tip?: string): Col<MRow> => ({ key: 'key', header, tip, render: (v) => <span className="block min-w-[8rem] max-w-[16rem] whitespace-normal leading-snug">{String(v)}</span> });
+const colsFor = (keys: (keyof MRow)[], first = '', firstTip?: string): Col<MRow>[] => [
+  nameCol(first, firstTip), ...keys.map((k, i) => { const m = METRICS.find((x) => x.key === k)!; return { key: k, header: m.header, bar: i === 0, render: m.render, tip: m.title } as Col<MRow>; }),
 ];
 const UNANS_COLS: Col<CallsResponse['unanswered'][number]>[] = [
-  { key: 'key', header: '' }, { key: 'never_reached', header: 'Leads never reached', bar: true },
-  { key: 'not_answered', header: 'Not answered, never connected after' }, { key: 'missed', header: 'Missed, never called back' },
+  { key: 'key', header: 'Touch point', tip: 'The lead\'s last touch before its last Sales call.' },
+  { key: 'never_reached', header: 'Leads never connected', bar: true, tip: 'Called, but not one call connected. Each lead once.' },
+  { key: 'not_answered', header: 'Not answered, never connected after', tip: 'Outgoing calls not picked up, with no connected call after them.' },
+  { key: 'missed', header: 'Missed, never called back', tip: 'Calls from the lead nobody picked up, with no Sales call back after them.' },
 ];
 const SPLIT_DIMS = ['touch_point', 'medium', 'campaign', 'lead_source'] as const;
 type SplitDim = (typeof SPLIT_DIMS)[number];
@@ -126,17 +131,25 @@ type LogRow = { code: string; bde: string | null; cz_days: number; cz_not_logged
 const LOG_COLS: Col<LogRow>[] = [
   { key: 'bde', header: 'BDE', render: (v, r) => <span className="block min-w-[9rem] max-w-[14rem] whitespace-normal leading-snug">{String(v ?? r.code)}</span> },
   { key: 'code', header: 'Employee id' },
-  { key: 'cz_days', header: 'Called (Callyzer)', bar: true }, { key: 'logged_pct', header: 'Logged in Salesforce', render: (v) => okPill(v) }, { key: 'cz_not_logged', header: 'Not logged' },
-  { key: 'sf_days', header: 'Logged (Salesforce)' }, { key: 'real_pct', header: 'With a real call', render: (v) => okPill(v) }, { key: 'sf_no_call', header: 'No real call' },
+  { key: 'cz_days', header: 'Called (Callyzer)', bar: true, tip: 'Lead-days with an outgoing call by this BDE.' },
+  { key: 'logged_pct', header: 'Logged in Salesforce', render: (v) => okPill(v), tip: 'Share of those call days with a Salesforce task by the BDE.' },
+  { key: 'cz_not_logged', header: 'Not logged', tip: 'Call days with no Salesforce task.' },
+  { key: 'sf_days', header: 'Logged (Salesforce)', tip: 'Lead-days with a Salesforce task by this BDE.' },
+  { key: 'real_pct', header: 'With a real call', render: (v) => okPill(v), tip: 'Share of those task days with an outgoing call that day.' },
+  { key: 'sf_no_call', header: 'No real call', tip: 'Task days with no outgoing call that day.' },
 ];
 const KIND_LABEL: Record<string, string> = { stage: 'Lead stage', ic: 'IC status', task: 'Follow-up task' };
 const okPill = (v: unknown) => { if (v == null) return '–'; const n = v as number; return <span className={`rounded-full px-2 py-0.5 text-[11px] font-semibold ${n >= 90 ? 'bg-emerald-100 text-emerald-800' : n >= 70 ? 'bg-amber-100 text-amber-800' : 'bg-red-100 text-red-800'}`}>{fmtPct(n, 0)}</span>; };
 const missPill = (v: unknown) => { if (v == null) return '–'; const n = v as number; return <span className={`rounded-full px-2 py-0.5 text-[11px] font-semibold ${n <= 10 ? 'bg-emerald-100 text-emerald-800' : n <= 30 ? 'bg-amber-100 text-amber-800' : 'bg-red-100 text-red-800'}`}>{fmtPct(n, 0)}</span>; };
+// issues only (user, 2026-12-03): the count, then its share of the actions that needed it; the Needed columns were dropped
 const SPLIT_COLS = [
-  { key: 'actions', header: 'Actions', bar: true },
-  { key: 'dial_needed', header: 'Needed a dial' }, { key: 'dial_missed_pct', header: 'No dial before', render: missPill },
-  { key: 'connect_needed', header: 'Needed a connect' }, { key: 'connect_missed_pct', header: 'No connect before', render: missPill },
-  { key: 'dialed_only', header: 'Dialed, never got through' },
+  { key: 'actions', header: 'Actions', bar: true, tip: 'Salesforce actions that should come with a call.' },
+  { key: 'missing', header: 'No call before', tip: 'Actions with no call of the needed kind earlier that day.' },
+  { key: 'dial_missed', header: 'No dial before', tip: 'Needed an outgoing call. None earlier that day.' },
+  { key: 'dial_missed_pct', header: 'No dial %', render: missPill, tip: 'No dial before ÷ actions that needed a dial.' },
+  { key: 'connect_missed', header: 'No connect before', tip: 'Needed a connected call. None earlier that day.' },
+  { key: 'connect_missed_pct', header: 'No connect %', render: missPill, tip: 'No connect before ÷ actions that needed a connect.' },
+  { key: 'dialed_only', header: 'Of these, dialed', tip: 'No connect before, but the BDE did dial the lead earlier that day.' },
 ];
 const ACT_BY_LABEL: Record<string, string> = { action: 'Action', touch_point: 'Touch point', lead_source: 'Lead source', class: 'Class', lead_stage: 'Lead stage now' };
 const actCols = (by: string): Col<ActRow>[] => [
@@ -144,8 +157,8 @@ const actCols = (by: string): Col<ActRow>[] => [
   ...(SPLIT_COLS as Col<ActRow>[]),
 ];
 const BDE_COLS: Col<BdeRow>[] = [
-  { key: 'bde', header: 'BDE', render: (v) => <span className="block min-w-[9rem] max-w-[14rem] whitespace-normal leading-snug">{String(v ?? '')}</span> },
-  { key: 'code', header: 'Employee id' }, ...(SPLIT_COLS as Col<BdeRow>[]),
+  { key: 'bde', header: 'BDE', tip: 'Callyzer name of the Sales staff member.', render: (v) => <span className="block min-w-[9rem] max-w-[14rem] whitespace-normal leading-snug">{String(v ?? '')}</span> },
+  { key: 'code', header: 'Employee id', tip: 'Callyzer employee code = Salesforce Employee Number.' }, ...(SPLIT_COLS as Col<BdeRow>[]),
 ];
 
 // ---- Compare periods (user, 2026-11-30: as in the DM Leads Console compare tab)
@@ -235,7 +248,7 @@ const callLeadCols = (isCall: boolean): Col<LeadRow>[] => [
   { key: 'first_name', header: 'Name', render: (v, r) => `${v ?? ''} ${r.last_name ?? ''}`.trim() || '–' },
   { key: 'mobile', header: 'Phone' },
   { key: 'lead_stage', header: 'Stage' }, { key: 'class_group', header: 'Class' }, { key: 'lead_source', header: 'Source' },
-  { key: 'touch_point', header: 'Credited touch' }, { key: 'owner_name', header: 'Owner' },
+  { key: 'touch_point', header: 'Credited touch', tip: 'The last touch before the lead\'s last Sales call, any date.' }, { key: 'owner_name', header: 'Owner' },
   { key: 'came_in', header: 'Came in', render: (v) => fmtDateTime(v as string) },
   { key: 'calls', header: 'Calls', align: 'right' }, { key: 'conn', header: 'Connected calls', align: 'right' }, { key: 'talk_min', header: 'Talk (min)', align: 'right' },
   { key: 'first_call', header: 'First call', render: (v) => fmtDateTime(v as string),
@@ -255,15 +268,14 @@ export default function Calls() {
   const [srcBy, setSrcBy] = useState<SplitDim>('touch_point');
   const [srcSplit, setSrcSplit] = useState<SplitDim | 'none'>('none');
   const split = srcSplit === srcBy ? 'none' : srcSplit;
-  // All leads = conversion % by talk band; Converted leads = how much talk the converted leads had before paying (2026-11-30)
-  const [talkView, setTalkView] = useState<'all' | 'converted'>('all');
   const [cmpBy, setCmpBy] = useState<string>('touch_point');
   const [cmpKeys, setCmpKeys] = useState<(keyof MRow)[]>(['leads', 'called_pct', 'connected_pct', 'talk_h', 'effort_pct', 'converted', 'conv_pct']);
   // Compare (user, 2026-11-30, like the DM Leads Console): two periods of one kind, First (blue) and Second (orange), side by side
   const [cmpKind, setCmpKind] = useState<CmpKind>('month');
   const [cmpA, setCmpA] = useState<string>(() => defaultPeriods('month')[0]);
   const [cmpB, setCmpB] = useState<string>(() => defaultPeriods('month')[1]);
-  const [talkDays, setTalkDays] = useState<'all' | '7' | '10' | '30' | '90'>('all');
+  // Talk time card (user, 2026-12-03): converted leads only, the last 3 to 14 days before paying, any date
+  const [talkDays, setTalkDays] = useState<'3' | '7' | '10' | '14'>('14');
   const [recentDays, setRecentDays] = useState<'3' | '7' | '14' | '30'>('7');
   const [cmpSearch, setCmpSearch] = useState('');
 
@@ -272,7 +284,7 @@ export default function Calls() {
   const pickBar = (label: string, dim: string, value: string) => toggleFocus({ dim, value, label });
   const callParams = {
     focus: focus.length ? JSON.stringify(focus.map((x) => [x.dim, x.value])) : '',
-    ...params, cbasis: cf.basis, called: cf.called, ctype: cf.callType, conv_on: 'connected', talk_days: talkDays === 'all' ? '' : talkDays, recent_days: recentDays,
+    ...params, cbasis: cf.basis, called: cf.called, ctype: cf.callType, conv_on: 'connected', talk_days: talkDays, recent_days: recentDays,
     eff_calls: cf.effCalls, eff_conn: cf.effConn === 'any' ? '0' : cf.effConn,
     dim_by: srcBy, dim_split: split === 'none' ? '' : split, cmp_by: cmpBy,
   };
@@ -304,7 +316,10 @@ export default function Calls() {
   const ad = qa.data?.data;
   const [bdeSearch, setBdeSearch] = useState('');
   const [bdeAll, setBdeAll] = useState(false);
-  const bdeRows = useMemo(() => { const s = bdeSearch.trim().toLowerCase(); return (ad?.by_bde ?? []).filter((r) => !s || `${r.bde} ${r.code}`.toLowerCase().includes(s)); }, [ad, bdeSearch]);
+  // issues only (user, 2026-12-03): rows with at least one action missing its call
+  const bdeRows = useMemo(() => { const s = bdeSearch.trim().toLowerCase(); return (ad?.by_bde ?? []).filter((r) => r.missing > 0 && (!s || `${r.bde} ${r.code}`.toLowerCase().includes(s))); }, [ad, bdeSearch]);
+  const actRows = useMemo(() => [...(ad?.by_value ?? [])].filter((r) => r.missing > 0).sort((a, b) => b.missing - a.missing), [ad]);
+  const [actAll, setActAll] = useState(false);
   const [logSearch, setLogSearch] = useState('');
   const logRows = useMemo(() => { const s = logSearch.trim().toLowerCase(); return (ad?.logging ?? []).filter((r) => !s || `${r.bde ?? ''} ${r.code}`.toLowerCase().includes(s)); }, [ad, logSearch]);
   const d = q.data?.data;
@@ -324,15 +339,14 @@ export default function Calls() {
   const share = (v: number | undefined) => (k?.leads ? ((v ?? 0) / k.leads) * 100 : null);
 
   // Calls and conversion: rows by one field, split by a second
-  const SRC_KEYS: (keyof MRow)[] = ['leads', 'called_pct', 'calls_per_lead', 'connected_pct', 'effort_pct', 'converted', 'conv_pct', 'calls_before_avg'];
-  const srcRows = d?.dims?.rows ?? [];
+  const SRC_KEYS: (keyof MRow)[] = ['leads', 'called_pct', 'calls_per_lead', 'connected_pct', 'effort_pct', 'converted', 'conv_pct', 'calls_before_avg'];  const srcRows = d?.dims?.rows ?? [];
 
   // Compare (user, 2026-11-30): rows by one field, the chosen measures for the First period (blue), the Second (orange), and the change
   const [cmpSlow, setCmpSlow] = useState(false);
   useEffect(() => { setCmpSlow(false); const t = setTimeout(() => setCmpSlow(true), 15000); return () => clearTimeout(t); }, [ra?.from, ra?.to, rb?.from, rb?.to, cmpBy]);
   const cmpSample = DRAFT_PAGES && !!d && (!!qA.error || !!qB.error || ((!qA.data || !qB.data) && cmpSlow));
   const cA = cmpSample && d ? sampleOf(d, 1) : qA.data?.data, cB = cmpSample && d ? sampleOf(d, 2) : qB.data?.data;
-  const cmpMetrics = METRICS.filter((m) => cmpKeys.includes(m.key));
+  const cmpMetrics = CMP_METRICS.filter((m) => cmpKeys.includes(m.key));
   const cmpRows = useMemo(() => {
     const srch = cmpSearch.trim().toLowerCase();
     const by = new Map<string, { key: string; a?: MRow; b?: MRow }>();
@@ -348,7 +362,7 @@ export default function Calls() {
     return o;
   }), [cmpRows, cmpMetrics, cmpBy, ra?.label, rb?.label]);
   const cmpCsvCols = useMemo(() => Object.keys(cmpCsv[0] ?? {}).map((k) => ({ key: k, header: k })) as Col<Record<string, unknown>>[], [cmpCsv]);
-  const toggleMetric = (m: keyof MRow) => setCmpKeys((ks) => (ks.includes(m) ? (ks.length > 1 ? ks.filter((x) => x !== m) : ks) : METRICS.map((x) => x.key).filter((x) => ks.includes(x) || x === m)));
+  const toggleMetric = (m: keyof MRow) => setCmpKeys((ks) => (ks.includes(m) ? (ks.length > 1 ? ks.filter((x) => x !== m) : ks) : CMP_METRICS.map((x) => x.key).filter((x) => ks.includes(x) || x === m)));
 
   const heat = useMemo(() => new Map((d?.heat ?? []).map((h) => [`${DOW[h.dow - 1]}|${h.hour}`, h])), [d]);
   const heatGet = (r: string, c: string) => { const h = heat.get(`${r}|${c}`); return h && h.calls >= 20 ? Math.round((h.connected / h.calls) * 100) : null; };
@@ -368,8 +382,12 @@ export default function Calls() {
   // the same three words on every lead split (user, 2026-11-30): Outgoing only / Incoming only / Both ways
   const calledSplit = k ? [{ label: 'Outgoing only', onClick: () => openLeads('Leads called · outgoing only', 'called_out_only'), value: fmtInt(k.called_out_only ?? 0), title: 'Sales called the lead; the lead never called Sales' }, { label: 'Incoming only', onClick: () => openLeads('Leads called · incoming only', 'called_in_only'), value: fmtInt(k.called_in_only ?? 0), title: 'the lead called Sales; Sales never called the lead' }, { label: 'Both ways', onClick: () => openLeads('Leads called · both ways', 'called_both'), value: fmtInt(k.called_both ?? 0), title: 'Sales called the lead AND the lead called Sales; each lead counted once' }] : undefined;
   const connSplit = k ? [{ label: 'Outgoing only', onClick: () => openLeads('Leads connected · outgoing only', 'conn_out_only'), value: fmtInt(k.conn_out_only ?? 0), title: 'connected only on calls Sales made' }, { label: 'Incoming only', onClick: () => openLeads('Leads connected · incoming only', 'conn_in_only'), value: fmtInt(k.conn_in_only ?? 0), title: 'connected only on calls the lead made' }, { label: 'Both ways', onClick: () => openLeads('Leads connected · both ways', 'conn_both'), value: fmtInt(k.conn_both ?? 0), title: 'connected on a Sales call AND on a call from the lead' }] : undefined;
-  const neverSplit = k ? [{ label: 'Outgoing only', onClick: () => openLeads('Never reached · outgoing only', 'never_out_only'), value: fmtInt(k.never_out_only ?? 0), title: 'Sales called; the lead never picked up, and never called back' }, { label: 'Incoming only', onClick: () => openLeads('Never reached · incoming only', 'never_in_only'), value: fmtInt(k.never_in_only ?? 0), title: 'the lead called; nobody picked up, and Sales never called' }, { label: 'Both ways', onClick: () => openLeads('Never reached · both ways', 'never_both'), value: fmtInt(k.never_both ?? 0), title: 'Sales called and the lead called too, but no call either way ever got through' }] : undefined;
+  const neverSplit = k ? [{ label: 'Outgoing only', onClick: () => openLeads('Never connected · outgoing only', 'never_out_only'), value: fmtInt(k.never_out_only ?? 0), title: 'Sales called; no call connected, and the lead never called' }, { label: 'Incoming only', onClick: () => openLeads('Never connected · incoming only', 'never_in_only'), value: fmtInt(k.never_in_only ?? 0), title: 'the lead called; no call connected, and Sales never called' }, { label: 'Both ways', onClick: () => openLeads('Never connected · both ways', 'never_both'), value: fmtInt(k.never_both ?? 0), title: 'Sales called and the lead called, but no call either way connected' }] : undefined;
   const convDef = 'Converted = paid after coming in, with a connected call. Conv % = converted ÷ connected leads.';
+  // Missed tile (user, 2026-12-03): the big number = missed calls nobody called back; below, how many were called back out of all missed
+  const missedAll = k?.missed ?? 0, missedNoCb = (k?.missed_nocb as number | undefined) ?? 0;
+  const neverTile = (tone: string) => <KpiTile tone={tone} icon={<Icon.Users />} def={NEVER_DEF} onClick={() => openLeads('Never connected', 'never_reached')} title="Never connected" value={fmtInt(k?.never_reached ?? 0)} sub="leads called, not one call connected" split={neverSplit} />;
+  const missedTile = <KpiTile tone="tone-red" icon={<Icon.Spark />} def="Missed calls = a lead called and nobody picked up (rejected and blocked count too). Not called back = no Sales call to the lead after it." onClick={() => openLeads('Leads with a missed call nobody called back', 'missed_nocb')} title="Missed calls, not called back" value={fmtInt(missedNoCb)} sub={`${fmtInt(missedAll - missedNoCb)} of ${fmtInt(missedAll)} missed calls were called back`} />;
 
   return (
     <div className="space-y-4">
@@ -383,11 +401,11 @@ export default function Calls() {
           <KpiTile tone="tone-brand" icon={<Icon.Spark />} def="Calls = every Sales call with a lead in the dates: Sales calling out and the lead calling in." onClick={() => openLeads('Leads called', 'called')} title="Calls" value={fmtInt(k?.calls ?? 0)} sub={`${num1(k?.calls_per_lead)} per lead called`} split={callSplit} />
           <KpiTile tone="tone-teal" icon={<Icon.Users />} def="Leads called = leads with at least one Sales call in the dates." onClick={() => openLeads('Leads called', 'called')} title="Leads called" value={fmtInt(k?.leads ?? 0)} sub="each lead once" split={calledSplit} />
           <KpiTile tone="tone-violet" icon={<Icon.Check />} def="Leads connected = leads with at least one call that connected." onClick={() => openLeads('Leads connected', 'connected')} title="Leads connected" value={fmtInt(k?.connected ?? 0)} sub={`${pctR(k?.connected_pct)} of leads called`} split={connSplit} />
+          <KpiTile tone="tone-orange" icon={<Icon.Check />} def={convDef} onClick={() => openLeads('Converted leads', 'converted')} title="Converted after a call" value={fmtInt(k?.converted ?? 0)} sub={`${pct2(k?.conv_pct)} of ${'connected leads'}`} />
           <KpiTile tone="tone-green" icon={<Icon.Calendar />} def="Talk time = connected minutes, added up. Converted leads: up to the payment day." onClick={() => openLeads('Leads with talk time', 'talk')} title="Talk time" value={`${fmtInt(Math.round(k?.talk_h ?? 0))} h`} sub={`${num1(k?.avg_talk_min)} min per connected call`} />
           <KpiTile tone="tone-amber" icon={<Icon.Users />} def="Callers = Sales staff who made or took at least one of these calls." title="Callers" value={fmtInt(k?.callers ?? 0)} sub="Sales staff with a call in the dates" />
-          <KpiTile tone="tone-red" icon={<Icon.Spark />} def="Missed = a lead called and nobody picked up. Rejected and blocked calls count too." onClick={() => openLeads('Leads with a missed call', 'missed')} title="Missed from leads" value={fmtInt(k?.missed ?? 0)} sub={`${fmtInt(missed.find((m) => m.key === 'Never called back')?.value ?? 0)} never called back`} />
-          <KpiTile tone="tone-orange" icon={<Icon.Check />} def={convDef} onClick={() => openLeads('Converted leads', 'converted')} title="Converted after a call" value={fmtInt(k?.converted ?? 0)} sub={`${pct2(k?.conv_pct)} of ${'connected leads'}`} />
-          <KpiTile tone="tone-pink" icon={<Icon.Users />} def={NEVER_DEF} onClick={() => openLeads('Never reached', 'never_reached')} title="Never reached" value={fmtInt(k?.never_reached ?? 0)} sub="unique leads · no call ever got through" split={neverSplit} />
+          {missedTile}
+          {neverTile('tone-pink')}
         </div>
       ) : (
         <div className="grid grid-cols-2 gap-4 sm:grid-cols-3 xl:grid-cols-5">
@@ -395,12 +413,13 @@ export default function Calls() {
           <KpiTile tone="tone-teal" icon={<Icon.Touch />} def="Leads called = leads with a Sales call since they came in." onClick={() => openLeads('Leads called', 'called')} title="Leads called" value={fmtInt(k?.called ?? 0)} sub={`${pctR(k?.called_pct)} of leads · ${fmtInt((k?.leads ?? 0) - (k?.called ?? 0))} never called`} split={calledSplit} />
           <KpiTile tone="tone-brand" icon={<Icon.Spark />} def="Calls = Sales calls with these leads since they came in." onClick={() => openLeads('Leads called', 'called')} title="Calls" value={fmtInt(k?.calls ?? 0)} sub={`${num1(k?.calls_per_lead)} per called lead · since the lead came in`} split={callSplit} />
           <KpiTile tone="tone-violet" icon={<Icon.Check />} def="Leads connected = leads with at least one call that connected." onClick={() => openLeads('Leads connected', 'connected')} title="Leads connected" value={fmtInt(k?.connected ?? 0)} sub={`${pctR(k?.connected_pct)} of leads called`} split={connSplit} />
+          <KpiTile tone="tone-orange" icon={<Icon.Check />} def={convDef} onClick={() => openLeads('Converted leads', 'converted')} title="Converted" value={fmtInt(k?.converted ?? 0)} sub={`${pct2(k?.conv_pct)} of ${'connected leads'}`} />
           <KpiTile tone="tone-green" icon={<Icon.Calendar />} def="Talk time = connected minutes since the lead came in. Converted leads: up to the payment day." onClick={() => openLeads('Leads with talk time', 'talk')} title="Talk time" value={`${fmtInt(Math.round(k?.talk_h ?? 0))} h`} sub={`${num1(k?.avg_talk_min)} min per connected call`} />
           <KpiTile tone="tone-amber" icon={<Icon.Users />} def="Enough effort = the rule set in the filter pane (Enough effort)." onClick={() => openLeads('Leads with enough effort', 'effort')} title="Enough effort" value={fmtInt(k?.effort ?? 0)} sub={`${pctR(k?.effort_pct)} of leads · ${(d?.definitions.effort ?? '').replace(/^Enough effort = /, '').replace(/.$/, '')}`} />
-          <KpiTile tone="tone-orange" icon={<Icon.Check />} def={convDef} onClick={() => openLeads('Converted leads', 'converted')} title="Converted" value={fmtInt(k?.converted ?? 0)} sub={`${pct2(k?.conv_pct)} of ${'connected leads'}`} />
-          <KpiTile tone="tone-red" icon={<Icon.Users />} def={NEVER_DEF} onClick={() => openLeads('Never reached', 'never_reached')} title="Never reached" value={fmtInt(k?.never_reached ?? 0)} sub="unique leads · no call ever got through" split={neverSplit} />
-          <KpiTile tone="tone-pink" icon={<Icon.Avg />} def="Connected calls up to the payment day ÷ converted leads." onClick={() => openLeads('Converted leads', 'converted')} title="Avg connected calls before conversion" value={num1(k?.calls_before_avg)} sub={`${fmtInt(k?.calls_before ?? 0)} connected calls up to the payment ÷ ${fmtInt(k?.converted ?? 0)} converted`} />
+          <KpiTile tone="tone-pink" icon={<Icon.Avg />} def="Connected Sales calls on the payment day and the 7 days before it ÷ converted leads. Calls outside the page's dates count too." onClick={() => openLeads('Converted leads', 'converted')} title="Avg connected calls, 7 days before paying" value={num1(k?.calls_before_avg)} sub={`${fmtInt(k?.calls_before ?? 0)} connected calls in those days ÷ ${fmtInt(k?.converted ?? 0)} converted`} />
           <KpiTile tone="tone-slate" icon={<Icon.Calendar />} def="Median wait from coming in to the first Sales call." onClick={() => openLeads('Leads called', 'called')} title="First call after coming in" value={k?.first_call_h == null ? '–' : `${k.first_call_h} h`} sub="median · leads called at least once" />
+          {missedTile}
+          {neverTile('tone-red')}
         </div>
       )}
 
@@ -434,13 +453,18 @@ export default function Calls() {
 
         <div className="grid gap-4 xl:grid-cols-3">
           <ChartCard title="Conversion by calls made" tone="tone-teal" subtitle="More calls, more sales? Hover a bar: conversion % of its connected leads." {...common} rows={bands} height={6 * 28 + 16}
+            help="Each lead once, in the band of its number of Sales calls since it came in. Calls = every call. Connected = calls that got through. Conversion % = converted ÷ the band's connected leads."
             titleAddon={<Segmented size="xs" value={bandBy} onChange={setBandBy} options={[{ value: 'calls', label: 'Calls' }, { value: 'connected', label: 'Connected' }]} />}>
             <HBars colorful data={bars(bands)} valueLabel="Leads" secondaryLabel="Conversion of connected" secondaryFormat={pct2n} onClick={(x) => pickBar(`${bandBy === 'calls' ? 'Calls made' : 'Connected calls'}: ${x}`, bandBy === 'calls' ? 'by_calls' : 'by_connected', x)} />
           </ChartCard>
-          <ChartCard title="Time to first call" tone="tone-amber" subtitle="How long leads waited for their first Sales call. Hover: conversion % of connected leads." {...common} rows={d?.first_call ?? []} height={6 * 28 + 16}>
+          <ChartCard title="Time to first call" tone="tone-amber" subtitle="How long leads waited for their first Sales call. Hover: conversion % of connected leads." {...common} rows={d?.first_call ?? []} height={6 * 28 + 16}
+            help="Wait = first Sales call minus the moment the lead came in (created, or its first touch in the dates). Each lead once.">
+
             <HBars colorful data={bars(ordered('first_call', d?.first_call))} valueLabel="Leads" secondaryLabel="Conversion of connected" secondaryFormat={pct2n} onClick={(x) => pickBar(`First call: ${x}`, 'first_call', x)} />
           </ChartCard>
-          <ChartCard title="Attempts to first connect" tone="tone-violet" subtitle="On which call the lead first picked up." {...common} rows={attempts} height={6 * 28 + 16}>
+          <ChartCard title="Attempts to first connect" tone="tone-violet" subtitle="On which call the lead first picked up." {...common} rows={attempts} height={6 * 28 + 16}
+            help="Counts the lead's Sales calls, in order, up to and including the first one that connected. Only leads that connected at least once.">
+
             <HBars colorful data={attempts.map((r) => ({ key: r.key, value: r.value, secondary: attemptsTotal ? (r.value / attemptsTotal) * 100 : undefined }))} valueLabel="Leads" secondaryLabel="Share" onClick={(x) => pickBar(`First connect: ${x}`, 'attempts', x)} />
           </ChartCard>
         </div>
@@ -448,12 +472,15 @@ export default function Calls() {
 
       {isCall && (
         <div className="grid gap-4 xl:grid-cols-2">
-          <ChartCard title="Calls by result" tone="tone-brand" subtitle="Every call with the lead: Sales calling out, and the lead calling in." {...common} rows={d?.results ?? []} height={6 * 28 + 16}>
+          <ChartCard title="Calls by result" tone="tone-brand" subtitle="Every call with the lead: Sales calling out, and the lead calling in." {...common} rows={d?.results ?? []} height={6 * 28 + 16}
+            help="Outgoing = Sales called the lead (connected = it got through). Incoming = the lead called and Sales picked up. Missed = the lead called and nobody picked up; rejected and blocked count too.">
             <HBars colorful data={bars(ordered('results', d?.results))} valueLabel="Calls" onClick={(x) => pickBar(`Call result: ${x}`, 'results', x)} />
           </ChartCard>
-          <ChartCard title="Calls by class" tone="tone-violet" subtitle="Calls by the lead's class. Click a bar to filter." {...common} rows={d?.by_class ?? []} height={Math.min(14, d?.by_class.length ?? 6) * 24 + 16}>
-            <HBars colorful data={[...(d?.by_class ?? [])].sort((a, b) => b.value - a.value).slice(0, 14).map((r) => ({ key: r.key, value: r.value, secondary: r.secondary ?? undefined, selected: picked('class', r.key) }))}
-              valueLabel="Calls" secondaryLabel="Connected" onClick={(x) => pickBar(`Class: ${x}`, 'class', x)} />
+          {/* split by call type (user, 2026-12-03): outgoing, answered incoming, missed, stacked */}
+          <ChartCard title="Calls by class" tone="tone-violet" subtitle="Calls by the lead's class, split by type. Click a bar to filter." {...common} rows={d?.by_class ?? []} height={260}
+            help="Outgoing = Sales called the lead. Incoming = the lead called and Sales picked up. Missed = the lead called and nobody picked up. Class = the class on the lead. The 14 classes with most calls.">
+            <VBars stacked data={[...(d?.by_class ?? [])].sort((a, b) => b.value - a.value).slice(0, 14).map((r) => ({ key: r.key, outgoing: r.outgoing ?? 0, incoming: r.incoming ?? 0, missed: r.missed ?? 0 }))}
+              xKey="key" bars={[{ key: 'outgoing', label: 'Outgoing' }, { key: 'incoming', label: 'Incoming' }, { key: 'missed', label: 'Missed' }]} onClick={(x) => pickBar(`Class: ${x}`, 'class', x)} />
           </ChartCard>
         </div>
       )}
@@ -461,7 +488,7 @@ export default function Calls() {
       <div ref={restRef} />
       <ChartCard title="Calls and conversion" tone="tone-pink" isTable fitContent rows={srcRows} columns={colsFor(SRC_KEYS)} height={260} fileName="Calls and conversion" {...commonRest}
         subtitle={split !== 'none' ? `Calling and sales by ${DIM_LABEL[srcBy]!.toLowerCase()}. Click + for each ${DIM_LABEL[split]!.toLowerCase()}, a row to filter.` : 'Calling and sales for each value. Click a row to filter.'}
-        help="Touch point = the credited touch: the last one before paying. An app touch under 30 min before paying gets no credit. Nor does one within 5 days after an outgoing Sales call got through. The touch before it gets the credit. Lead source = the source on the lead."
+        help="Touch point, medium and campaign = the lead's last touch before its last Sales call, any date. Lead source = the source on the lead. Each lead sits in one row."
         titleAddon={<span className="flex items-center gap-1.5 text-xs text-ink-3">
           <select className="input h-7 py-0 text-xs" value={srcBy} onChange={(e) => setSrcBy(e.target.value as SplitDim)}>
             {SPLIT_DIMS.map((x) => <option key={x} value={x}>{DIM_LABEL[x]}</option>)}
@@ -472,54 +499,66 @@ export default function Calls() {
             {SPLIT_DIMS.filter((x) => x !== srcBy).map((x) => <option key={x} value={x}>{DIM_LABEL[x]}</option>)}
           </select>
         </span>}>
-        <DataTable key={srcBy + split} rows={srcRows} columns={colsFor(SRC_KEYS)} compact maxHeight="100%" initialSort={{ id: 'leads', desc: true }}
-          highlight={(r) => picked(srcBy, r.key)} onRowClick={(r) => pickBar(`${DIM_LABEL[srcBy] ?? srcBy}: ${r.key}`, `dim:${srcBy}`, r.key)}
-          subRows={split !== 'none' ? (r) => r.children : undefined} onSubRowClick={split !== 'none' ? (pr, c) => { pickBar(`${DIM_LABEL[srcBy] ?? srcBy}: ${pr.key}`, `dim:${srcBy}`, pr.key); pickBar(`${DIM_LABEL[split] ?? split}: ${c.key}`, `dim:${split}`, c.key); } : undefined} />
+        {/* the table, with the rules it rests on in a small legend beside it (user, 2026-12-03) */}
+        <div className="flex h-full min-h-0 flex-col gap-3 lg:flex-row">
+          <div className="min-h-0 min-w-0 flex-1">
+            <DataTable key={srcBy + split} rows={srcRows} columns={colsFor(SRC_KEYS, DIM_LABEL[srcBy], srcBy === 'lead_source' ? 'The source written on the lead.' : 'From the lead\'s last touch before its last Sales call.')} compact maxHeight="100%" initialSort={{ id: 'leads', desc: true }}
+              highlight={(r) => picked(srcBy, r.key)} onRowClick={(r) => pickBar(`${DIM_LABEL[srcBy] ?? srcBy}: ${r.key}`, `dim:${srcBy}`, r.key)}
+              subRows={split !== 'none' ? (r) => r.children : undefined} onSubRowClick={split !== 'none' ? (pr, c) => { pickBar(`${DIM_LABEL[srcBy] ?? srcBy}: ${pr.key}`, `dim:${srcBy}`, pr.key); pickBar(`${DIM_LABEL[split] ?? split}: ${c.key}`, `dim:${split}`, c.key); } : undefined} />
+          </div>
+          <ul className="shrink-0 space-y-1 rounded-xl border border-line bg-surface-2 px-3 py-2 text-[11px] leading-snug text-ink-3 lg:w-56">
+            <li><b className="text-ink-2">Touch point</b> = last touch before the lead's last Sales call. Any date, even before the page's dates.</li>
+            <li><b className="text-ink-2">Converted lead</b>: its last call up to the payment day.</li>
+            <li><b className="text-ink-2">No Sales call</b> (converted: none up to the payment day) = (no touch).</li>
+            <li><b className="text-ink-2">App touch</b>: no credit if an outgoing Sales call connected in the 5 days before the install.</li>
+            <li><b className="text-ink-2">Each lead</b> once. Calls are matched by the last 10 digits of the number.</li>
+            <li><b className="text-ink-2">Avg connected calls</b> = payment day and the 7 days before it.</li>
+          </ul>
+        </div>
       </ChartCard>
 
       {/* one row of three (user, 2026-11-30) */}
       <div className="grid gap-4 xl:grid-cols-3">
-        <ChartCard title="Talk time and conversion" tone="tone-teal" {...commonRest} rows={talk} height={6 * 28 + 16}
-          subtitle={talkView === 'all'
-            ? `Does more talk mean more sales? Leads by their talk time with Sales${talkDays === 'all' ? '' : `, last ${talkDays} days before paying (or before the end of the dates)`}. Hover: conversion % of the band's leads.`
-            : `How much talk the ${fmtInt(talk.reduce((a, r) => a + (r.converted ?? 0), 0))} converted leads had before paying${talkDays === 'all' ? '' : `, last ${talkDays} days`}.`}
-          titleAddon={<span className="flex flex-wrap items-center gap-1.5">
-            <Segmented size="xs" value={talkView} onChange={setTalkView} options={[{ value: 'all', label: 'All leads', title: 'every lead in the filters: conversion % by talk band' }, { value: 'converted', label: 'Converted leads', title: 'only the converted leads: how much talk they had before paying' }]} />
-          </span>}
-          actions={<Segmented size="xs" value={talkDays} onChange={setTalkDays} options={[{ value: 'all', label: 'All', title: 'every counted call up to the payment (or the end of the dates)' }, { value: '7', label: '7 d' }, { value: '10', label: '10 d' }, { value: '30', label: '30 d' }, { value: '90', label: '90 d' }]} />}
-          help="Talk time = connected minutes, added up. Converted leads: up to the payment day. Others: up to the end of the dates. 7–90 d = only those last days. Called only after paying = every call came after the payment.">
+        {/* converted leads only, the last 3–14 days before paying, any date (user, 2026-12-03; the All leads view was removed) */}
+        <ChartCard title="Talk time before conversion" tone="tone-teal" {...commonRest} rows={talk} height={6 * 28 + 16}
+          subtitle={`How much the ${fmtInt(talk.reduce((a, r) => a + r.value, 0))} converted leads talked with Sales in the ${talkDays} days before paying.`}
+          actions={<Segmented size="xs" value={talkDays} onChange={setTalkDays} options={[{ value: '3', label: '3 d' }, { value: '7', label: '7 d' }, { value: '10', label: '10 d' }, { value: '14', label: '14 d' }]} />}
+          help="Converted leads only. Talk time = connected minutes with Sales, added up, on the payment day and the chosen days before it. Calls before the page's dates count too. No calls in those days = no Sales call at all in that window.">
           {(() => {
-            const convTotal = talk.reduce((a, r) => a + (r.converted ?? 0), 0);
-            return talkView === 'all'
-              ? <HBars colorful data={bars(talk)} valueLabel="Leads" secondaryLabel="Conversion of the band's leads" secondaryFormat={pct2n} onClick={(x) => pickBar(`Talk time: ${x}`, 'talk', x)} />
-              : <HBars colorful data={talk.map((r) => ({ key: r.key, value: r.converted ?? 0, secondary: convTotal ? ((r.converted ?? 0) / convTotal) * 100 : undefined }))} valueLabel="Converted leads" secondaryLabel="Share of converted" onClick={(x) => pickBar(`Talk time: ${x}`, 'talk', x)} />;
+            const convTotal = talk.reduce((a, r) => a + r.value, 0);
+            return <HBars colorful data={talk.map((r) => ({ key: r.key, value: r.value, secondary: convTotal ? (r.value / convTotal) * 100 : undefined }))} valueLabel="Converted leads" secondaryLabel="Share of converted" onClick={(x) => pickBar(`Talk time: ${x}`, 'talk', x)} />;
           })()}
         </ChartCard>
         <ChartCard title="Paid without a connected call" tone="tone-orange" {...commonRest} rows={pnc} height={5 * 28 + 16}
           subtitle={`${fmtInt(pnc.reduce((a, r) => a + r.value, 0))} leads paid though no call with them connected in these dates.`}
           actions={<Segmented size="xs" value={recentDays} onChange={setRecentDays} options={[{ value: '3', label: '3 d' }, { value: '7', label: '7 d' }, { value: '14', label: '14 d' }, { value: '30', label: '30 d' }]} />}
-          help="Paid, with no connected Sales call. Connected before = got through before the lead came in. Called in the last N days = tried, never got through. No call in the N days = the last try was earlier. Called only after paying = first call came after the payment. Never called = no Sales call at all.">
+          help="Paid, with no connected Sales call since the lead came in (Call date basis: inside the dates). Connected before = a connected call before the lead came in, as far back as Callyzer goes (16 Oct 2026). Called in the last N days = tried, never got through. No call in the N days = the last try was earlier. Called only after paying = first call came after the payment. Never called = no Sales call at all.">
           <HBars colorful data={bars(pnc)} valueLabel="Leads" onClick={(x) => pickBar(`Paid, not connected: ${x}`, 'pnc', x)} />
         </ChartCard>
-        <ChartCard title="Missed calls from leads" tone="tone-red" subtitle={`${fmtInt(missed.reduce((s, r) => s + r.value, 0))} calls from leads went unanswered. How soon Sales called back.`} {...commonRest} rows={missed} height={5 * 28 + 16}>
+        <ChartCard title="Missed calls from leads" tone="tone-red" subtitle={`${fmtInt(missed.reduce((s, r) => s + r.value, 0))} calls from leads went unanswered. How soon Sales called back.`} {...commonRest} rows={missed} height={5 * 28 + 16}
+          help="Missed = the lead called and nobody picked up; rejected and blocked count too. Called back = the next outgoing Sales call to that number, by anyone. 24 h = 24 hours from the missed call.">
+
           <HBars colorful data={bars(missed)} valueLabel="Missed calls" onClick={(x) => pickBar(`Missed call: ${x}`, 'missed', x)} />
         </ChartCard>
       </div>
 
       <ChartCard title="Unanswered, never followed up" tone="tone-amber" isTable fitContent rows={d?.unanswered ?? []} columns={UNANS_COLS} height={200} {...commonRest}
         subtitle="Calls nobody followed up, by touch point. Click a row to filter."
-        help="Never reached = called, but nothing connected. Not answered = no pickup, and no connect later. Missed = the lead called, nobody picked up, and no call back.">
+        help="Touch point = the lead's last touch before its last Sales call. Never connected = called, but not one call connected. Not answered = no pickup, and no connect later. Missed = the lead called, nobody picked up, and no call back.">
         <DataTable rows={d?.unanswered ?? []} columns={UNANS_COLS} compact maxHeight="100%" initialSort={{ id: 'never_reached', desc: true }}
           highlight={(r) => picked('touch_point', r.key)} onRowClick={(r) => pickBar(`Never followed up: ${r.key}`, 'unanswered', r.key)} />
       </ChartCard>
 
       <ChartCard title="Best time to call" tone="tone-violet" subtitle={`Connect % of outgoing calls, by day and hour (${pctR(k?.out_calls ? (100 * (k.out_conn ?? 0)) / k.out_calls : null)} overall). Per call, so lower than Leads connected. Blank = under 20 calls.`} {...common}
-        rows={d?.heat ?? []} height={260} fitContent {...commonRest}>
+        rows={d?.heat ?? []} height={260} fitContent {...commonRest}
+        help="Outgoing Sales calls only. Each cell = connected calls ÷ calls made that weekday and hour (IST). Blank = fewer than 20 calls.">
         <Heatmap rows={DOW} cols={HOURS} rowLabel="Day" colLabel="Hour" get={(r, c) => heatGet(r, c)} format={(v) => `${v}%`} onClick={(r, c) => pickBar(`Called on ${r} at ${c}:00`, 'heat', `${DOW.indexOf(r) + 1}|${c}`)}
           colText={(c) => `${c}:00`} cellTitle={(r, c, v) => `${r} ${c}:00 · ${v == null ? 'too few calls' : `${v}% connected`} · ${fmtInt(heat.get(`${r}|${c}`)?.calls ?? 0)} calls`} />
       </ChartCard>
 
-      <ChartCard title="Calls per day" tone="tone-green" subtitle="Calls, answered calls and sales each day. Click a day to zoom in." {...commonRest} rows={d?.daily ?? []} height={260}>
+      <ChartCard title="Calls per day" tone="tone-green" subtitle="Calls, answered calls and sales each day. Click a day to zoom in." {...commonRest} rows={d?.daily ?? []} height={260}
+        help="Calls = the page's Sales calls on that day, both ways. Connected = those that got through. Conversions = leads whose first payment was that day.">
+
         <DailyLines data={(d?.daily ?? []).map((r) => ({ ...r, d: r.d.slice(5) }))} xKey="d"
           lines={[{ key: 'calls', label: 'Calls' }, { key: 'connected', label: 'Connected' }, { key: 'conversions', label: 'Conversions' }]}
           onClick={(x) => { const row = (d?.daily ?? []).find((r) => r.d.slice(5) === x); if (row) set({ preset: 'custom', from: row.d, to: row.d }); }} />
@@ -528,7 +567,7 @@ export default function Calls() {
       <ChartCard title="Compare" tone="tone-brand" rows={cmpCsv} columns={cmpCsvCols} isTable fitContent height={320} fileName="Compare"
         loading={!cmpSample && (qA.isLoading || qB.isLoading)} error={cmpSample ? null : qA.error ?? qB.error} onRetry={() => { qA.refetch(); qB.refetch(); }}
         subtitle={`Two periods side by side, by ${(DIM_LABEL[cmpBy] ?? '').toLowerCase()}. Change = the second against the first.`}
-        help="Each period has its own dates. Every other filter is the page's. Change = (second − first) ÷ first. Green = better."
+        help="Each period has its own dates. Every other filter is the page's. Change = (second − first) ÷ first. Green = better. Hover a column name for what it counts."
         titleAddon={<select className="input h-7 py-0 text-xs" value={cmpBy} onChange={(e) => setCmpBy(e.target.value)} title="Rows by">
           {['touch_point', 'campaign', 'medium', 'lead_source', 'class', 'owner'].map((x) => <option key={x} value={x}>{DIM_LABEL[x]}</option>)}
         </select>}
@@ -544,7 +583,7 @@ export default function Calls() {
           <button type="button" className="btn h-7 px-2.5 text-xs" onClick={() => { setCmpA(cmpB); setCmpB(cmpA); }}>Swap</button>
         </div>
         <div className="mb-2 flex flex-wrap gap-1">
-          {METRICS.map((m) => (
+          {CMP_METRICS.map((m) => (
             <button key={String(m.key)} type="button" title={m.title} onClick={() => toggleMetric(m.key)}
               className={`rounded-full border px-2 py-0.5 text-[11px] ${cmpKeys.includes(m.key) ? 'border-accent bg-accent/10 font-semibold text-accent' : 'border-line text-ink-3 hover:text-ink'}`}>{m.header}</button>
           ))}
@@ -556,12 +595,13 @@ export default function Calls() {
             <table className="w-full border-collapse">
               <thead className="sticky top-0 z-10 bg-surface-2">
                 <tr>
-                  <th rowSpan={2} className="th !static align-bottom">{DIM_LABEL[cmpBy]}</th>
+                  <th rowSpan={2} className="th !static align-bottom" title={['touch_point', 'medium', 'campaign'].includes(cmpBy) ? 'From the lead\'s last touch before its last Sales call, any date.' : undefined}>{DIM_LABEL[cmpBy]}</th>
                   <th colSpan={cmpMetrics.length} className="th !static cmp-a !border-b-0 text-center"><span className="cmp-chip-a">{ra.label}</span></th>
                   <th colSpan={cmpMetrics.length} className="th !static cmp-b !border-b-0 text-center"><span className="cmp-chip-b">{rb.label}</span> <span className="normal-case tracking-normal text-ink-3">· colour = change against {ra.label}</span></th>
                 </tr>
                 <tr>
-                  {(['a', 'b'] as const).flatMap((p) => cmpMetrics.map((m) => <th key={p + String(m.key)} title={m.title} className={`th !static text-right ${m.header.length > 14 ? '!whitespace-normal min-w-[6.5rem] max-w-[8.5rem] align-bottom leading-tight' : ''} ${p === 'a' ? 'cmp-a' : 'cmp-b'}`}>{m.header}</th>))}
+                  {/* each header carries its note on hover, marked with a dotted underline (user, 2026-12-03) */}
+                  {(['a', 'b'] as const).flatMap((p) => cmpMetrics.map((m) => <th key={p + String(m.key)} title={m.title} className={`th !static text-right ${m.header.length > 14 ? '!whitespace-normal min-w-[6.5rem] max-w-[8.5rem] align-bottom leading-tight' : ''} ${p === 'a' ? 'cmp-a' : 'cmp-b'}`}><span className="cursor-help underline decoration-dotted underline-offset-2">{m.header}</span></th>))}
                 </tr>
               </thead>
               <tbody>
@@ -595,7 +635,7 @@ export default function Calls() {
       <div className="rounded-xl border border-line bg-surface-2 px-3 py-2 text-[12px] text-ink-2">
         <b className="text-ink">1 · Salesforce → Callyzer.</b> For every Salesforce action that needs a call (a stage change, an IC status, a follow-up task): did the BDE who made it call the lead earlier that day? {ad?.rules.window ?? ''}
       </div>
-      <div className="grid grid-cols-2 gap-4 sm:grid-cols-5">
+      <div className="grid grid-cols-2 gap-4 sm:grid-cols-4">
         <KpiTile tone="tone-brand" icon={<Icon.Check />} title="Actions checked" value={fmtInt(ad?.kpis.actions ?? 0)} sub={`by ${fmtInt(ad?.kpis.bdes ?? 0)} BDEs in the dates`}
           def="BDE actions in Salesforce that should come with a call." />
         <KpiTile tone="tone-green" icon={<Icon.Check />} title="Had the call before" value={pctR(ad?.kpis.ok_pct)} sub={`${fmtInt(ad?.kpis.ok ?? 0)} actions had the call they need`}
@@ -603,25 +643,30 @@ export default function Calls() {
           split={ad ? [{ label: 'Dial', value: pctR(ad.kpis.dial_ok_pct), title: 'of the actions that need a dial' }, { label: 'Connect', value: pctR(ad.kpis.connect_ok_pct), title: 'of the actions that need a connected call' }] : undefined} />
         <KpiTile tone="tone-red" icon={<Icon.Spark />} title="No call before the action" value={fmtInt(ad?.kpis.missing ?? 0)} sub="the BDE made no call of the kind needed, earlier that day"
           def="No call of the needed kind by that BDE, to that lead, earlier the same day."
-          split={ad ? [{ label: 'No dial', value: fmtInt(ad.kpis.dial_needed - ad.kpis.dial_ok), title: 'needed a dial: no outgoing call earlier that day' }, { label: 'No connect', value: fmtInt(ad.kpis.connect_needed - ad.kpis.connect_ok), title: 'needed a connected call: none earlier that day' }] : undefined} />
-        <KpiTile tone="tone-amber" icon={<Icon.Users />} title="Dialed, never got through" value={fmtInt(ad?.kpis.dialed_not_connected ?? 0)} sub="needed a connected call; the BDE dialed, no call connected"
-          def="Needed a connect. The BDE dialled that day, but nothing got through." />
+          split={ad ? [{ label: 'No dial', value: fmtInt(ad.kpis.dial_needed - ad.kpis.dial_ok), title: 'needed a dial: no outgoing call earlier that day' }, { label: 'No connect', value: fmtInt(ad.kpis.connect_needed - ad.kpis.connect_ok), title: 'needed a connected call: none earlier that day' },
+            // part of No connect (user, 2026-12-03; was its own tile)
+            { label: 'of these, dialed', value: fmtInt(ad.kpis.dialed_not_connected), title: 'No connect, but the BDE dialled earlier that day: nothing got through' }] : undefined} />
         <KpiTile tone="tone-slate" icon={<Icon.Users />} title="Not checked" value={fmtInt(ad?.kpis.not_on_callyzer ?? 0)} sub="made by people the check cannot link to Callyzer"
           def={`Actions by people with no matching Callyzer Sales account. Set their Employee Number in Salesforce to fix it. Also left out: ${fmtInt(ad?.kpis.no_phone ?? 0)} actions on leads with no valid number.`}
           split={ad ? [{ label: 'Admin accounts', value: fmtInt(ad.kpis.not_linked_admin), title: 'System / delegated administrators: bulk changes, not calling' }, { label: 'Staff, no employee id', value: fmtInt(ad.kpis.not_linked_staff), title: 'BDE actions that cannot be checked until the employee id is set' }] : undefined} />
       </div>
-      <ChartCard title={`Activity check by ${(ACT_BY_LABEL[actBy] ?? 'action').toLowerCase()}`} tone="tone-violet" isTable fitContent rows={ad?.by_value ?? []} columns={actCols(actBy)} height={260} loading={qa.isLoading} error={qa.error} onRetry={qa.refetch}
+      <ChartCard title={`Activity check by ${(ACT_BY_LABEL[actBy] ?? 'action').toLowerCase()}`} tone="tone-violet" isTable fitContent rows={actRows} columns={actCols(actBy)} height={260} loading={qa.isLoading} error={qa.error} onRetry={qa.refetch}
         titleAddon={<select className="input h-7 py-0 text-xs" value={actBy} onChange={(e) => setActBy(e.target.value)} title="Compare by">
           {Object.keys(ACT_BY_LABEL).map((x) => <option key={x} value={x}>{ACT_BY_LABEL[x]}</option>)}
         </select>}
-        subtitle="Needed a dial: % with none before. Needed a connect: % with none before."
-        help={`${ad?.rules.window ?? ''} ${ad?.rules.dial ?? ''} ${ad?.rules.connect ?? ''} Touch point = the lead's last touch before the action.`}>
-        <DataTable key={actBy} rows={ad?.by_value ?? []} columns={actCols(actBy)} compact maxHeight={420} initialSort={{ id: 'actions', desc: true }} />
+        subtitle={`${fmtInt(actRows.length)} values with a missing call. Largest gaps first.`}
+        help={`${ad?.rules.window ?? ''} ${ad?.rules.dial ?? ''} ${ad?.rules.connect ?? ''} Touch point = the lead's last touch before the action. Only values with at least one action missing its call.`}>
+        {/* the first rows, as in the BDE card (user, 2026-12-03) */}
+        <DataTable key={actBy} rows={actAll ? actRows : actRows.slice(0, 15)} columns={actCols(actBy)} compact maxHeight={actAll ? 560 : '100%'} initialSort={{ id: 'missing', desc: true }} />
+        {actRows.length > 15 && (
+          <button type="button" className="mt-2 text-xs font-medium text-accent hover:underline" onClick={() => setActAll(!actAll)}>{actAll ? 'Show the first 15' : `Show all ${fmtInt(actRows.length)}`}</button>
+        )}
       </ChartCard>
       <ChartCard title="Activity check by BDE" tone="tone-red" isTable fitContent rows={bdeRows} columns={BDE_COLS} height={260} loading={qa.isLoading} error={qa.error} onRetry={qa.refetch}
         subtitle={`${fmtInt(bdeRows.length)} BDEs. % of actions with no dial, or no connect, before.`}
+        help={`${ad?.rules.window ?? ''} ${ad?.rules.dial ?? ''} ${ad?.rules.connect ?? ''}`}
         actions={<CardSearch value={bdeSearch} onChange={setBdeSearch} count={bdeRows.length} placeholder="Find a BDE…" />}>
-        <DataTable rows={bdeSearch.trim() ? bdeRows : bdeRows.slice(0, 15)} columns={BDE_COLS} compact maxHeight="100%" initialSort={{ id: 'actions', desc: true }} />
+        <DataTable rows={bdeSearch.trim() ? bdeRows : bdeRows.slice(0, 15)} columns={BDE_COLS} compact maxHeight="100%" initialSort={{ id: 'missing', desc: true }} />
         {!bdeSearch.trim() && bdeRows.length > 15 && (
           <button type="button" className="mt-2 text-xs font-medium text-accent hover:underline" onClick={() => setBdeAll(true)}>{`Show all ${fmtInt(bdeRows.length)} BDEs`}</button>
         )}
@@ -657,14 +702,25 @@ export default function Calls() {
               </div>
             </div>
             <div className="min-h-0 flex-1 overflow-hidden p-3">
-              <DataTable rows={bdeRows} columns={BDE_COLS} compact maxHeight="100%" initialSort={{ id: 'actions', desc: true }} />
+              <DataTable rows={bdeRows} columns={BDE_COLS} compact maxHeight="100%" initialSort={{ id: 'missing', desc: true }} />
             </div>
           </div>
         </div>
       )}
 
       {drill && <DrillDrawer drill={drill} onClose={() => setDrill(null)} />}
-      <Note><b>How it counts.</b> {d?.definitions.calls} {d?.definitions.converted} {d?.definitions.effort} {d?.definitions.sales_only}</Note>
+      {/* one rule per line (user, 2026-12-03: the run-on paragraph read as outdated) */}
+      <Note><b>How it counts.</b>
+        <ul className="mt-1 list-disc space-y-0.5 pl-4">
+          <li>{d?.definitions.calls}</li>
+          <li>{d?.definitions.connected}</li>
+          <li>{d?.definitions.converted}</li>
+          <li>{d?.definitions.effort}</li>
+          <li>Touch = a Lead Touch record in Salesforce: one time the lead came in through a channel (a form, an app install, an ad, a webinar). A lead's touch point is its latest touch at or before its last Sales call, on any date. No Sales call, or no touch by then = (no touch).</li>
+          <li>Eduport App touch: no credit if an outgoing Sales call connected in the 5 days before the install. The touch before it gets the credit.</li>
+          <li>{d?.definitions.sales_only}</li>
+        </ul>
+      </Note>
     </div>
   );
 }

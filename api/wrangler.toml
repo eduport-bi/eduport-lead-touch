@@ -37,10 +37,11 @@ run_worker_first = ["/api/*"]
 # Optional later: a Hyperdrive binding named HYPERDRIVE takes precedence when present.
 # (2026-12-02, 19:10 IST) Hyperdrive OFF: the account's free daily allowance (100,000 queries, shared with eduport-renewal-db) ran out
 # and every page failed until 00:00 UTC. The Worker connects through the DATABASE_URL secret (Supabase transaction pooler, port 6543)
-# meanwhile. To turn Hyperdrive back on (after the reset or on the Workers Paid plan): remove the # from the three lines below, deploy.
-# [[hyperdrive]]
-# binding = "HYPERDRIVE"
-# id = "c6890bf7a94c409e88a2fbcb42ee9bf6"
+# meanwhile. (2026-12-03) Back ON: the account moved to Workers Paid, which has no daily Hyperdrive query limit.
+# To bypass it again, comment out the three lines below and deploy; the Worker falls back to DATABASE_URL.
+[[hyperdrive]]
+binding = "HYPERDRIVE"
+id = "c6890bf7a94c409e88a2fbcb42ee9bf6"
 
 # --- Response cache (api/src/cache.ts): answers keyed on the data version; shared across isolates through KV
 [[kv_namespaces]]

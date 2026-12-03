@@ -1,5 +1,5 @@
 import { titleCase } from '../lib/format';
-import { useMemo, useState, type ReactNode } from 'react';
+import { useMemo, useRef, useState, type MouseEvent, type ReactNode } from 'react';
 import { flexRender, getCoreRowModel, getSortedRowModel, useReactTable, type ColumnDef, type SortingState, type Row } from '@tanstack/react-table';
 
 export interface Col<R> {
@@ -39,6 +39,15 @@ export function DataTable<R extends object>({ rows, columns, compact, onRowClick
   const [expanded, setExpanded] = useState<string | null>(null);
   const [openKeys, setOpenKeys] = useState<Set<string>>(() => new Set());
   const toggleOpen = (k: string) => setOpenKeys((s) => { const n = new Set(s); if (n.has(k)) n.delete(k); else n.add(k); return n; });
+  // copying from a row (user, 2026-12-03): a row click waits a moment and is dropped when text was selected (drag, or a double-click on a
+  // number), so selecting a phone number no longer opens the lead
+  const clickTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const selecting = () => (typeof window !== 'undefined' && (window.getSelection()?.toString().trim().length ?? 0) > 0);
+  const rowClick = (fn: () => void) => (e: MouseEvent) => {
+    if (clickTimer.current) clearTimeout(clickTimer.current);
+    if (e.detail > 1 || selecting()) { clickTimer.current = null; return; }
+    clickTimer.current = setTimeout(() => { clickTimer.current = null; if (!selecting()) fn(); }, 250);
+  };
   const fmtCell = (c: Col<R>, row: R): ReactNode => {
     const v = (row as Record<string, unknown>)[c.key];
     return c.render ? c.render(v, row) : isNum(v) ? new Intl.NumberFormat('en-IN', { maximumFractionDigits: 2 }).format(v) : v == null ? '–' : typeof v === 'boolean' ? (v ? 'Yes' : 'No') : String(v);
@@ -110,7 +119,7 @@ export function DataTable<R extends object>({ rows, columns, compact, onRowClick
             return (
               <FragmentRow key={k}>
                 <tr className={`${onRowClick || renderExpanded ? 'cursor-pointer hover:bg-accent/5' : ''} ${highlight?.(r.original) ? 'bg-[#fab219]/10' : ''}`}
-                  onClick={() => { onRowClick?.(r.original); if (renderExpanded) setExpanded(open ? null : k); }}>
+                  onClick={onRowClick || renderExpanded ? rowClick(() => { onRowClick?.(r.original); if (renderExpanded) setExpanded(open ? null : k); }) : undefined}>
                   {renderExpanded && <td className="td text-ink-3">{open ? '▾' : '▸'}</td>}
                   {r.getVisibleCells().map((cell, ci) => {
                     const c = cols.find((x) => x.key === cell.column.id);
@@ -127,7 +136,7 @@ export function DataTable<R extends object>({ rows, columns, compact, onRowClick
                   })}
                 </tr>
                 {kidsOpen && kids!.map((child, i) => (
-                  <tr key={`${k}/${i}`} className={`bg-surface-2 ${onSubRowClick ? 'cursor-pointer hover:bg-accent/5' : ''}`} onClick={() => onSubRowClick?.(r.original, child)}>
+                  <tr key={`${k}/${i}`} className={`bg-surface-2 ${onSubRowClick ? 'cursor-pointer hover:bg-accent/5' : ''}`} onClick={onSubRowClick ? rowClick(() => onSubRowClick(r.original, child)) : undefined}>
                     {renderExpanded && <td className="td" />}
                     {cols.map((c, ci) => {
                       const v = (child as Record<string, unknown>)[c.key];

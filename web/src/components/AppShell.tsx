@@ -9,6 +9,9 @@ import { useAuth, ROLE_LABEL, canExplore } from '../lib/auth';
 import { UserMenu } from './UserMenu';
 import { SyncButton } from './SyncButton';
 import { useUpdating } from '../lib/api';
+import { savedTabSearch } from '../lib/filters';
+// each tab opens with its own last filters, not the current tab's (user, 2026-12-03)
+const tabSearch = (path: string) => { const q = savedTabSearch(path); return q ? '?' + q : ''; };
 
 /** draft pages (sample data) show on the preview site and locally only, never on the live site */
 export const DRAFT_PAGES = typeof location !== 'undefined' && (location.hostname.startsWith('lead-source-') || location.hostname === 'localhost' || location.hostname === '127.0.0.1');
@@ -61,7 +64,7 @@ export function AppShell() {
           <div className="px-3 pb-1 text-[10px] font-semibold uppercase tracking-wider text-ink-3">Pages</div>
           <nav className="space-y-0.5">
             {nav.map((n) => (
-              <NavLink key={n.to} to={{ pathname: n.to, search: window.location.search }} end={n.to === '/'}
+              <NavLink key={n.to} to={{ pathname: n.to, search: tabSearch(n.to) }} end={n.to === '/'}
                 className={({ isActive }) => `flex items-center gap-2.5 rounded-lg px-3 py-2 text-xs font-medium transition ${isActive ? 'bg-accent/10 text-accent' : 'text-ink-2 hover:bg-surface-2 hover:text-ink'}`}>
                 <span className="opacity-80">{n.icon}</span>{n.label}
               </NavLink>
@@ -86,7 +89,7 @@ export function AppShell() {
       <div className="flex min-w-0 flex-1 flex-col">
         <header ref={headerRef} className="sticky top-0 z-40 flex items-center justify-between gap-2 border-b border-line bg-surface px-6 py-2.5">
           <div className="flex items-center gap-2">
-            <select className="input md:hidden" value={window.location.pathname} onChange={(e) => (window.location.href = e.target.value + window.location.search)}>
+            <select className="input md:hidden" value={window.location.pathname} onChange={(e) => (window.location.href = e.target.value + tabSearch(e.target.value))}>
               {nav.map((n) => <option key={n.to} value={n.to}>{n.label}</option>)}
             </select>
             <Popover width="w-96" trigger={

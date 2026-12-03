@@ -4,7 +4,7 @@ import { titleCase } from './format';
  * shareable via link). Every page reads `params` and passes it to the API.
  */
 import { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react';
-import { useSearchParams } from 'react-router-dom';
+import { useLocation, useSearchParams } from 'react-router-dom';
 import { authCall } from './auth';
 
 export type Basis = 'created' | 'touch' | 'payment';
@@ -84,6 +84,12 @@ export const PRESETS: { key: string; label: string; range: () => [string, string
 ];
 
 const STORAGE_KEY = 'lt-filters-v1';
+/** each tab keeps its own filters and dates (2026-12-03): one saved filter set per page */
+const tabKey = (pathname: string) => `${STORAGE_KEY}:${pathname.replace(/\/+$/, '') || '/'}`;
+/** the query string this browser last used on a tab ('' = none yet: the page's defaults) */
+export function savedTabSearch(pathname: string): string {
+  try { return localStorage.getItem(tabKey(pathname)) ?? ''; } catch { return ''; }
+}
 // (2026-11-26) the single saved "Default" filter set per account (/auth/filter) is no longer read or offered: named filter views replace
 // it. A bare URL opens with the browser's last filter set.
 
@@ -143,16 +149,18 @@ export function toApiParams(f: FilterState): Record<string, string> {
 
 function useCommittedFilters() {
   const [sp, setSp] = useSearchParams();
+  const { pathname } = useLocation();
 
-  // sticky: on a bare URL apply the browser's last filter set
+  // sticky, per tab (user, 2026-12-03: a filter set on one tab does not carry across to the others): on a bare URL apply the filters
+  // this browser last used on THIS tab
   useEffect(() => {
     const bare = [...sp.keys()].length === 0;
-    if (bare) { try { const saved = localStorage.getItem(STORAGE_KEY); if (saved) setSp(new URLSearchParams(saved), { replace: true }); } catch { /* ignore */ } }
+    if (bare) { const saved = savedTabSearch(pathname); if (saved) setSp(new URLSearchParams(saved), { replace: true }); }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  }, [pathname]);
 
   const f = useMemo(() => parse(sp), [sp]);
-  useEffect(() => { try { localStorage.setItem(STORAGE_KEY, serialize(f).toString()); } catch { /* ignore */ } }, [f]);
+  useEffect(() => { try { localStorage.setItem(tabKey(pathname), serialize(f).toString()); } catch { /* ignore */ } }, [f, pathname]);
 
   const set = useCallback((patch: Partial<FilterState> | ((prev: FilterState) => FilterState)) => {
     setSp((prev) => {
