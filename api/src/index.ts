@@ -119,7 +119,9 @@ export function warmUrls(): { core: string[]; more: string[] } {
   // Lead Call Analytics (2026-11-30): a cold Call-basis view takes ~30 s, so its default view (the default effort rule and the Sales team's
   // "a connect of 30 s+"), the Compare card's default pair (last month, this month) and the activity check are computed before anyone asks
   // (2026-12-02) the Compare card asks only for its rows (part=compare): its own stored answer
-  const callsQ = (b: string, eff: string, part = '') => `/api/calls?${b}&cbasis=call&called=all&ctype=all&conv_on=connected&recent_days=7&${eff}&dim_by=touch_point&cmp_by=touch_point${part ? `&part=${part}` : ''}`;
+  // (2026-12-04) talk_days=14, the page's default, in place of recent_days=7: the page stopped sending recent_days on 3 Dec (Paid without a
+  // connected call removed), so the warmed answer no longer matched the page's request and every first visit was cold (~20 s)
+  const callsQ = (b: string, eff: string, part = '') => `/api/calls?${b}&cbasis=call&called=all&ctype=all&conv_on=connected&talk_days=14&${eff}&dim_by=touch_point&cmp_by=touch_point${part ? `&part=${part}` : ''}`;
   const todayIst = ymd(nowIst);
   const monthStart = `${todayIst.slice(0, 7)}-01`;
   const lastStart = ymd(new Date(Date.UTC(Number(todayIst.slice(0, 4)), Number(todayIst.slice(5, 7)) - 2, 1)));
