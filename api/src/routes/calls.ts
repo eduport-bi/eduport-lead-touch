@@ -408,7 +408,7 @@ async function runCalls(sql: Sql, f: Filters, periods: Periods, q: Record<string
            SELECT ${dimExpr(TP)} AS key,
                   count(*) FILTER (WHERE p.never_reached)::int AS never_reached,
                   count(*) FILTER (WHERE u.na > 0 AND p.conn = 0)::int AS not_answered,   -- leads, not calls (user, 2026-12-04): an unanswered outgoing call and not one connected call in the page's dates
-                  COALESCE(sum(u.ms), 0)::int AS missed
+                  count(*) FILTER (WHERE u.ms > 0)::int AS missed   -- leads, not calls (user, 2026-12-04): a missed call from the lead with no outgoing call after it
            FROM (SELECT pc.lead_id,
                         count(*) FILTER (WHERE pc.call_type = 'OUTGOING' AND NOT pc.is_connected) AS na,
                         count(*) FILTER (WHERE pc.call_type IN ('MISSED', 'REJECTED', 'BLOCKED') AND (lc.last_out IS NULL OR lc.last_out < pc.started_at)) AS ms

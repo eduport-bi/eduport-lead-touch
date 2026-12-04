@@ -101,9 +101,8 @@ const colsFor = (keys: (keyof MRow)[], first = '', firstTip?: string): Col<MRow>
 ];
 const UNANS_COLS: Col<CallsResponse['unanswered'][number]>[] = [
   { key: 'key', header: 'Touch point', tip: 'The lead\'s last touch before its last Sales call.' },
-  { key: 'never_reached', header: 'Leads never connected', bar: true, tip: 'Called, but not one call connected. Each lead once.' },
-  { key: 'not_answered', header: 'Leads not answered, never connected', tip: 'Leads with an outgoing call not picked up, and not one connected call in these dates. Each lead once.' },
-  { key: 'missed', header: 'Missed, never called back', tip: 'Calls from the lead nobody picked up, with no Sales call back after them.' },
+  { key: 'not_answered', header: 'Leads not answered, never connected', bar: true, tip: 'Leads with an outgoing call not picked up, and not one connected call in these dates. Each lead once.' },
+  { key: 'missed', header: 'Leads missed, never called back', tip: 'Leads who called, nobody picked up, and no Sales call back after it. Each lead once.' },
 ];
 const SPLIT_DIMS = ['touch_point', 'medium', 'campaign', 'lead_source'] as const;
 type SplitDim = (typeof SPLIT_DIMS)[number];
@@ -158,8 +157,7 @@ const actCols = (by: string): Col<ActRow>[] => [
 ];
 const BDE_COLS: Col<BdeRow>[] = [
   { key: 'bde', header: 'BDE', tip: 'Callyzer name of the Sales staff member.', render: (v) => <span className="block min-w-[9rem] max-w-[14rem] whitespace-normal leading-snug">{String(v ?? '')}</span> },
-  { key: 'code', header: 'Employee id', tip: 'Callyzer employee code = Salesforce Employee Number.' }, ...(SPLIT_COLS.slice(0, 1) as Col<BdeRow>[]),
-  { key: 'missing', header: 'No call before', tip: 'Actions with no call of the needed kind earlier that day.' }, ...(SPLIT_COLS.slice(1) as Col<BdeRow>[]),   // By action drops it (user, 2026-12-04)
+  { key: 'code', header: 'Employee id', tip: 'Callyzer employee code = Salesforce Employee Number.' }, ...(SPLIT_COLS as Col<BdeRow>[]),
 ];
 
 // ---- Compare periods (user, 2026-11-30: as in the DM Leads Console compare tab)
@@ -536,8 +534,8 @@ export default function Calls() {
 
       <ChartCard title="Unanswered, never followed up" tone="tone-amber" isTable fitContent rows={d?.unanswered ?? []} columns={UNANS_COLS} height={200} {...commonRest}
         subtitle="Calls nobody followed up, by touch point. Click a row to filter."
-        help="Touch point = the lead's last touch before its last Sales call. Never connected = called, but not one call connected. Not answered = leads with a call not picked up and not one connected call in these dates. Missed = the lead called, nobody picked up, and no call back.">
-        <DataTable rows={d?.unanswered ?? []} columns={UNANS_COLS} compact maxHeight="100%" initialSort={{ id: 'never_reached', desc: true }}
+        help="Touch point = the lead's last touch before its last Sales call. Not answered = leads with a call not picked up and not one connected call in these dates. Missed = the lead called, nobody picked up, and no call back.">
+        <DataTable rows={d?.unanswered ?? []} columns={UNANS_COLS} compact maxHeight="100%" initialSort={{ id: 'not_answered', desc: true }}
           highlight={(r) => picked('touch_point', r.key)} onRowClick={(r) => pickBar(`Never followed up: ${r.key}`, 'unanswered', r.key)} />
       </ChartCard>
 
@@ -673,7 +671,7 @@ export default function Calls() {
         subtitle={`${fmtInt(bdeRows.length)} BDEs. % of actions with no dial, or no connect, before.`}
         help={`${ad?.rules.window ?? ''} ${ad?.rules.dial ?? ''} ${ad?.rules.connect ?? ''}`}
         actions={<CardSearch value={bdeSearch} onChange={setBdeSearch} count={bdeRows.length} placeholder="Find a BDE…" />}>
-        <DataTable rows={bdeSearch.trim() ? bdeRows : bdeRows.slice(0, 15)} columns={BDE_COLS} compact maxHeight="100%" initialSort={{ id: 'missing', desc: true }} />
+        <DataTable rows={bdeSearch.trim() ? bdeRows : bdeRows.slice(0, 15)} columns={BDE_COLS} compact maxHeight="100%" initialSort={{ id: 'actions', desc: true }} />
         {!bdeSearch.trim() && bdeRows.length > 15 && (
           <button type="button" className="mt-2 text-xs font-medium text-accent hover:underline" onClick={() => setBdeAll(true)}>{`Show all ${fmtInt(bdeRows.length)} BDEs`}</button>
         )}
@@ -712,7 +710,7 @@ export default function Calls() {
               </div>
             </div>
             <div className="min-h-0 flex-1 overflow-hidden p-3">
-              <DataTable rows={bdeRows} columns={BDE_COLS} compact maxHeight="100%" initialSort={{ id: 'missing', desc: true }} />
+              <DataTable rows={bdeRows} columns={BDE_COLS} compact maxHeight="100%" initialSort={{ id: 'actions', desc: true }} />
             </div>
           </div>
         </div>
