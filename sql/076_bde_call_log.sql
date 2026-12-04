@@ -46,12 +46,12 @@ CREATE INDEX IF NOT EXISTS mv_bde_call_log_day ON analytics.mv_bde_call_log (day
 @@
 GRANT SELECT ON analytics.mv_bde_call_log TO metabase_ro;
 
--- ===== PART B (with "deploy") =====
+-- ===== PART B (with "deploy"; run 4 Dec 2026 after Worker 1931ce25) =====
 -- @@
 -- DO $$
 -- DECLARE d text;
 -- BEGIN
---   d := pg_get_functiondef('analytics.refresh_all()'::regprocedure);
+--   d := pg_get_functiondef('analytics.refresh_all(boolean)'::regprocedure);
 --   d := replace(d, '''analytics.mv_bde_call_days''', '''analytics.mv_bde_call_log''');
 --   IF (length(d) - length(replace(d, 'mv_bde_call_log', ''))) / length('mv_bde_call_log') <> 1 THEN RAISE EXCEPTION 'refresh_all: mv_bde_call_log not listed exactly once'; END IF;
 --   EXECUTE d;
