@@ -88,7 +88,7 @@ const METRICS: { key: keyof MRow; header: string; render?: (v: unknown) => React
   { key: 'effort_pct', header: 'Enough effort %', render: pill, title: 'Share of leads that meet the Enough effort rule (filter pane).', higherBetter: true },
   { key: 'converted', header: 'Converted', title: 'Paid on or after the day the lead came in, with a connected call.', higherBetter: true },
   { key: 'conv_pct', header: 'Conv % of connected', render: pct2, title: 'Converted ÷ connected leads.', higherBetter: true },
-  { key: 'calls_before_avg', header: 'Avg connected calls, 7 days before paying', render: num1, title: 'Connected calls on the payment day and the 7 days before it ÷ converted leads. Any date.', higherBetter: false },
+  { key: 'calls_before_avg', header: 'Avg connected calls, 10 days before paying', render: num1, title: 'Connected calls on the payment day and the 10 days before it ÷ converted leads. Any date.', higherBetter: false },
   { key: 'first_call_h', header: 'Hours to first call', render: num1, title: 'Median wait from coming in to the first Sales call.', higherBetter: false },
   { key: 'missed', header: 'Missed calls', title: 'Calls from leads nobody picked up.', higherBetter: false },
   { key: 'not_answered_pct', header: 'Not answered %', render: pctR, title: 'Outgoing calls that did not connect.', higherBetter: false },
@@ -102,7 +102,7 @@ const colsFor = (keys: (keyof MRow)[], first = '', firstTip?: string): Col<MRow>
 const UNANS_COLS: Col<CallsResponse['unanswered'][number]>[] = [
   { key: 'key', header: 'Touch point', tip: 'The lead\'s last touch before its last Sales call.' },
   { key: 'never_reached', header: 'Leads never connected', bar: true, tip: 'Called, but not one call connected. Each lead once.' },
-  { key: 'not_answered', header: 'Not answered, never connected after', tip: 'Outgoing calls not picked up, with no connected call after them.' },
+  { key: 'not_answered', header: 'Leads not answered, never connected', tip: 'Leads with an outgoing call not picked up, and not one connected call in these dates. Each lead once.' },
   { key: 'missed', header: 'Missed, never called back', tip: 'Calls from the lead nobody picked up, with no Sales call back after them.' },
 ];
 const SPLIT_DIMS = ['touch_point', 'medium', 'campaign', 'lead_source'] as const;
@@ -145,7 +145,6 @@ const missPill = (v: unknown) => { if (v == null) return '–'; const n = v as n
 // issues only (user, 2026-12-03): the count, then its share of the actions that needed it; the Needed columns were dropped
 const SPLIT_COLS = [
   { key: 'actions', header: 'Actions', bar: true, tip: 'Salesforce actions that should come with a call.' },
-  { key: 'missing', header: 'No call before', tip: 'Actions with no call of the needed kind earlier that day.' },
   { key: 'dial_missed', header: 'No dial before', tip: 'Needed an outgoing call. None earlier that day.' },
   { key: 'dial_missed_pct', header: 'No dial %', render: missPill, tip: 'No dial before ÷ actions that needed a dial.' },
   { key: 'connect_missed', header: 'No connect before', tip: 'Needed a connected call. None earlier that day.' },
@@ -159,7 +158,8 @@ const actCols = (by: string): Col<ActRow>[] => [
 ];
 const BDE_COLS: Col<BdeRow>[] = [
   { key: 'bde', header: 'BDE', tip: 'Callyzer name of the Sales staff member.', render: (v) => <span className="block min-w-[9rem] max-w-[14rem] whitespace-normal leading-snug">{String(v ?? '')}</span> },
-  { key: 'code', header: 'Employee id', tip: 'Callyzer employee code = Salesforce Employee Number.' }, ...(SPLIT_COLS as Col<BdeRow>[]),
+  { key: 'code', header: 'Employee id', tip: 'Callyzer employee code = Salesforce Employee Number.' }, ...(SPLIT_COLS.slice(0, 1) as Col<BdeRow>[]),
+  { key: 'missing', header: 'No call before', tip: 'Actions with no call of the needed kind earlier that day.' }, ...(SPLIT_COLS.slice(1) as Col<BdeRow>[]),   // By action drops it (user, 2026-12-04)
 ];
 
 // ---- Compare periods (user, 2026-11-30: as in the DM Leads Console compare tab)
@@ -416,7 +416,7 @@ export default function Calls() {
           <KpiTile tone="tone-orange" icon={<Icon.Check />} def={convDef} onClick={() => openLeads('Converted leads', 'converted')} title="Converted" value={fmtInt(k?.converted ?? 0)} sub={`${pct2(k?.conv_pct)} of ${'connected leads'}`} />
           <KpiTile tone="tone-green" icon={<Icon.Calendar />} def="Talk time = connected minutes since the lead came in. Converted leads: up to the payment day." onClick={() => openLeads('Leads with talk time', 'talk')} title="Talk time" value={`${fmtInt(Math.round(k?.talk_h ?? 0))} h`} sub={`${num1(k?.avg_talk_min)} min per connected call`} />
           <KpiTile tone="tone-amber" icon={<Icon.Users />} def="Enough effort = the rule set in the filter pane (Enough effort)." onClick={() => openLeads('Leads with enough effort', 'effort')} title="Enough effort" value={fmtInt(k?.effort ?? 0)} sub={`${pctR(k?.effort_pct)} of leads · ${(d?.definitions.effort ?? '').replace(/^Enough effort = /, '').replace(/.$/, '')}`} />
-          <KpiTile tone="tone-pink" icon={<Icon.Avg />} def="Connected Sales calls on the payment day and the 7 days before it ÷ converted leads. Calls outside the page's dates count too." onClick={() => openLeads('Converted leads', 'converted')} title="Avg connected calls, 7 days before paying" value={num1(k?.calls_before_avg)} sub={`${fmtInt(k?.calls_before ?? 0)} connected calls in those days ÷ ${fmtInt(k?.converted ?? 0)} converted`} />
+          <KpiTile tone="tone-pink" icon={<Icon.Avg />} def="Connected Sales calls on the payment day and the 10 days before it ÷ converted leads. Calls outside the page's dates count too." onClick={() => openLeads('Converted leads', 'converted')} title="Avg connected calls, 10 days before paying" value={num1(k?.calls_before_avg)} sub={`${fmtInt(k?.calls_before ?? 0)} connected calls in those days ÷ ${fmtInt(k?.converted ?? 0)} converted`} />
           <KpiTile tone="tone-slate" icon={<Icon.Calendar />} def="Median wait from coming in to the first Sales call." onClick={() => openLeads('Leads called', 'called')} title="First call after coming in" value={k?.first_call_h == null ? '–' : `${k.first_call_h} h`} sub="median · leads called at least once" />
           {missedTile}
           {neverTile('tone-red')}
@@ -508,11 +508,9 @@ export default function Calls() {
           </div>
           <ul className="shrink-0 space-y-1 rounded-xl border border-line bg-surface-2 px-3 py-2 text-[11px] leading-snug text-ink-3 lg:w-56">
             <li><b className="text-ink-2">Touch point</b> = last touch before the lead's last Sales call. Any date, even before the page's dates.</li>
-            <li><b className="text-ink-2">Converted lead</b>: its last call up to the payment day.</li>
-            <li><b className="text-ink-2">No touch</b> = the lead had no Sales call, or a paid lead had no Sales call by the day it paid, or no touch came before the call.</li>
             <li><b className="text-ink-2">App touch</b>: no credit if an outgoing Sales call connected in the 5 days before the install.</li>
-            <li><b className="text-ink-2">Each lead</b> once. Calls are matched by the last 10 digits of the number.</li>
-            <li><b className="text-ink-2">Avg connected calls</b> = payment day and the 7 days before it.</li>
+            <li>A lead is counted only once.</li>
+            <li><b className="text-ink-2">Avg connected calls</b> = payment day and the 10 days before it.</li>
           </ul>
         </div>
       </ChartCard>
@@ -538,7 +536,7 @@ export default function Calls() {
 
       <ChartCard title="Unanswered, never followed up" tone="tone-amber" isTable fitContent rows={d?.unanswered ?? []} columns={UNANS_COLS} height={200} {...commonRest}
         subtitle="Calls nobody followed up, by touch point. Click a row to filter."
-        help="Touch point = the lead's last touch before its last Sales call. Never connected = called, but not one call connected. Not answered = no pickup, and no connect later. Missed = the lead called, nobody picked up, and no call back.">
+        help="Touch point = the lead's last touch before its last Sales call. Never connected = called, but not one call connected. Not answered = leads with a call not picked up and not one connected call in these dates. Missed = the lead called, nobody picked up, and no call back.">
         <DataTable rows={d?.unanswered ?? []} columns={UNANS_COLS} compact maxHeight="100%" initialSort={{ id: 'never_reached', desc: true }}
           highlight={(r) => picked('touch_point', r.key)} onRowClick={(r) => pickBar(`Never followed up: ${r.key}`, 'unanswered', r.key)} />
       </ChartCard>
@@ -666,7 +664,7 @@ export default function Calls() {
         subtitle={`${fmtInt(actRows.length)} values with a missing call. Largest gaps first.`}
         help={`${ad?.rules.window ?? ''} ${ad?.rules.dial ?? ''} ${ad?.rules.connect ?? ''} Touch point = the lead's last touch before the action. Only values with at least one action missing its call.`}>
         {/* the first rows, as in the BDE card (user, 2026-12-03) */}
-        <DataTable key={actBy} rows={actAll ? actRows : actRows.slice(0, 15)} columns={actCols(actBy)} compact maxHeight={actAll ? 560 : '100%'} initialSort={{ id: 'missing', desc: true }} />
+        <DataTable key={actBy} rows={actAll ? actRows : actRows.slice(0, 15)} columns={actCols(actBy)} compact maxHeight={actAll ? 560 : '100%'} initialSort={{ id: 'actions', desc: true }} />
         {actRows.length > 15 && (
           <button type="button" className="mt-2 text-xs font-medium text-accent hover:underline" onClick={() => setActAll(!actAll)}>{actAll ? 'Show the first 15' : `Show all ${fmtInt(actRows.length)}`}</button>
         )}

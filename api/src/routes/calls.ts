@@ -51,8 +51,8 @@ const measures = (sql: Sql, convConnected = true) => sql`
   round(COALESCE(sum(p.talk), 0) / 3600.0, 1)::float8 AS talk_h,
   count(*) FILTER (WHERE p.effort)::int AS effort,
   count(*) FILTER (WHERE p.converted)::int AS converted,
-  -- CONNECTED Sales calls on the payment day and the 7 days before it, any date (user, 2026-12-03; was: up to the payment day, inside the page's calls)
-  COALESCE(sum(p.conn_7d) FILTER (WHERE p.converted), 0)::int AS calls_before,
+  -- CONNECTED Sales calls on the payment day and the 10 days before it, any date (user, 2026-12-04, was 7 days; was: up to the payment day, inside the page's calls)
+  COALESCE(sum(p.conn_10d) FILTER (WHERE p.converted), 0)::int AS calls_before,
   COALESCE(sum(p.missed_nocb), 0)::int AS missed_nocb,
   COALESCE(sum(p.conn_calls), 0)::int AS conn_calls,
   COALESCE(sum(p.conn_conv), 0)::int AS conn_conv,
@@ -178,7 +178,7 @@ async function runCalls(sql: Sql, f: Filters, periods: Periods, q: Record<string
                        WHEN cb.next - m.started_at < interval '24 hours' THEN 'Called back in 1–24 h' ELSE 'Called back after 24 h' END`;
     const resultKey = sql`CASE WHEN pc.call_type = 'OUTGOING' AND pc.is_connected THEN 'Outgoing · connected' WHEN pc.call_type = 'OUTGOING' THEN 'Outgoing · not connected'
                        WHEN pc.call_type = 'INCOMING' THEN 'Incoming' ELSE 'Missed' END`;
-    const neverFixed = sql`((pc.call_type = 'OUTGOING' AND NOT pc.is_connected AND (lc.last_conn IS NULL OR lc.last_conn < pc.started_at))
+    const neverFixed = sql`((pc.call_type = 'OUTGOING' AND NOT pc.is_connected AND p.conn = 0)   -- not one connected call in the page's dates (user, 2026-12-04)
                        OR (pc.call_type IN ${MISSED_T} AND (lc.last_out IS NULL OR lc.last_out < pc.started_at)))`;
     // Which leads one tile, bar, row or cell stands for. T = where to look for the lead's calls: pc (the page's leads) for the lead lists,
     // c (all the calls of the lead set, before the page's leads are picked) for the page picks below.
@@ -346,15 +346,15 @@ async function runCalls(sql: Sql, f: Filters, periods: Periods, q: Record<string
                CASE WHEN l.first_pay IS NOT NULL AND l.first_pay >= (l.came_in AT TIME ZONE 'Asia/Kolkata')::date
                     THEN ca.last_before_pay ELSE ca.last_call END AS credit_at,
                -- paid leads (user, 2026-12-03): Sales calls to the number in the 14 days before the payment day and on it, ANY date (not only the page's
-               -- dates): connected calls in the last 7 days (Avg connected calls before conversion) and the talk card's last N days
-               COALESCE(pw.conn_7d, 0) AS conn_7d, COALESCE(pw.tw_n, 0) AS tw_n, COALESCE(pw.tw_conn, 0) AS tw_conn, COALESCE(pw.tw_talk, 0) AS tw_talk,
+               -- dates): connected calls in the last 10 days (Avg connected calls before conversion) and the talk card's last N days
+               COALESCE(pw.conn_10d, 0) AS conn_10d, COALESCE(pw.tw_n, 0) AS tw_n, COALESCE(pw.tw_conn, 0) AS tw_conn, COALESCE(pw.tw_talk, 0) AS tw_talk,
                -- #5 never reached: called, no call connected, and no connected Sales call after it either (no callback that got through)
                (COALESCE(ca.calls, 0) > 0 AND COALESCE(ca.conn, 0) = 0 AND (lc.last_conn IS NULL OR lc.last_conn < ca.first_call)) AS never_reached,
                (lc.first_conn IS NOT NULL AND lc.first_conn < l.came_in) AS connected_before, lc.last_conn,
                COALESCE(ca.calls_before_pay, 0) AS calls_before_pay, COALESCE(ca.conn_before_pay, 0) AS conn_before_pay, COALESCE(ca.talk_before_pay, 0) AS talk_before_pay, l.first_pay
         FROM l LEFT JOIN ca ON ca.lead_id = l.lead_id LEFT JOIN lc ON lc.phone_key = l.phone_key
         LEFT JOIN LATERAL (
-          SELECT count(*) FILTER (WHERE x.is_connected AND x.started_at >= ((l.first_pay - 7)::timestamp AT TIME ZONE 'Asia/Kolkata'))::int AS conn_7d,
+          SELECT count(*) FILTER (WHERE x.is_connected AND x.started_at >= ((l.first_pay - 10)::timestamp AT TIME ZONE 'Asia/Kolkata'))::int AS conn_10d,
                  count(*) FILTER (WHERE x.started_at >= ((l.first_pay - ${talkDays}::int)::timestamp AT TIME ZONE 'Asia/Kolkata'))::int AS tw_n,
                  count(*) FILTER (WHERE x.is_connected AND x.started_at >= ((l.first_pay - ${talkDays}::int)::timestamp AT TIME ZONE 'Asia/Kolkata'))::int AS tw_conn,
                  COALESCE(sum(x.duration_sec) FILTER (WHERE x.started_at >= ((l.first_pay - ${talkDays}::int)::timestamp AT TIME ZONE 'Asia/Kolkata')), 0)::bigint AS tw_talk
@@ -407,10 +407,10 @@ async function runCalls(sql: Sql, f: Filters, periods: Periods, q: Record<string
            -- (2026-12-02) counted per lead first (one row per called lead), then grouped by the credited touch: was every call joined to it (4 s)
            SELECT ${dimExpr(TP)} AS key,
                   count(*) FILTER (WHERE p.never_reached)::int AS never_reached,
-                  COALESCE(sum(u.na), 0)::int AS not_answered,
+                  count(*) FILTER (WHERE u.na > 0 AND p.conn = 0)::int AS not_answered,   -- leads, not calls (user, 2026-12-04): an unanswered outgoing call and not one connected call in the page's dates
                   COALESCE(sum(u.ms), 0)::int AS missed
            FROM (SELECT pc.lead_id,
-                        count(*) FILTER (WHERE pc.call_type = 'OUTGOING' AND NOT pc.is_connected AND (lc.last_conn IS NULL OR lc.last_conn < pc.started_at)) AS na,
+                        count(*) FILTER (WHERE pc.call_type = 'OUTGOING' AND NOT pc.is_connected) AS na,
                         count(*) FILTER (WHERE pc.call_type IN ('MISSED', 'REJECTED', 'BLOCKED') AND (lc.last_out IS NULL OR lc.last_out < pc.started_at)) AS ms
                  FROM pc LEFT JOIN lc ON lc.phone_key = pc.phone_key GROUP BY pc.lead_id) u
            JOIN p ON p.lead_id = u.lead_id LEFT JOIN ft ON ft.lead_id = u.lead_id GROUP BY 1) x)` : sql`NULL::json`} AS unanswered,

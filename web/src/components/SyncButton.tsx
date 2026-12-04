@@ -46,7 +46,8 @@ export function SyncButton() {
         <span className={`h-1.5 w-1.5 rounded-full ${dot}`} /> {running ? 'Syncing…' : busy ? 'Starting…' : 'Sync now'}
       </button>
       {msg && <span className="text-[11px] text-ink-3">{msg}</span>}
-      {r && !msg && <a className="text-[11px] text-ink-3 hover:text-ink" href={r.html_url} target="_blank" rel="noreferrer">last run {fmtDateTime(r.started_at)} · {r.conclusion ?? r.status}</a>}
+      {/* a good run needs no line: "Data as of" already says how fresh the data is. Only a running or failed sync shows here. */}
+      {r && !msg && r.conclusion !== 'success' && <a className="text-[11px] text-ink-3 hover:text-ink" href={r.html_url} target="_blank" rel="noreferrer">{running ? `sync started ${fmtDateTime(r.started_at)}` : `last sync failed · started ${fmtDateTime(r.started_at)}`}</a>}
     </div>
   );
 }
