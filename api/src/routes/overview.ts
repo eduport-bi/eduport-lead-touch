@@ -398,7 +398,8 @@ overview.get('/overview', (c) =>
         SELECT count(*)::int AS new_leads,
                count(*) FILTER (WHERE EXISTS (SELECT 1 FROM analytics.mv_touch_flat t WHERE t.lead_id = l.lead_id))::int AS new_leads_touched
         FROM analytics.mv_lead_lite l WHERE ${newLeadWhere(sql, f, periods.current)}` : none(),   // narrow materialized copy (sql/035): the count scans a fraction of the lead table
-      // Yet to connect: leads of the selection (every stage, Converted included) with NO contact on or after their FIRST TOUCH IN THE SELECTION: no call Task
+      // Yet to connect: leads of the selection (every stage, Converted included) with NO contact on or after their creation, or (touch basis) their
+      // LAST touch in the selection when later (2026-11-27; see yetRows in new_leads.ts): no call Task
       // (the Turnaround card's "activity", salesforce.lead_calls.call_days) AND no Lead Stage change AND no Interested Course status change
       // from that day on (a status is only changed after a call, so a change counts as contact even without a Task). "New" is never a
       // decision, on the lead or on a course: a new Interested Course created in status New after the touch is not contact. For Converted
@@ -550,7 +551,7 @@ overview.get('/overview', (c) =>
         leads_basis: f.basis === 'created' ? 'Dates = lead created date.' : 'Dates = touch date.',
         converted_first: 'Leads whose first payment came on or after a touch, and inside the window. Never-touched leads count when they paid after the lead was created ("no touch" split).',
         sf_converted: 'Touched leads marked Converted in Salesforce (reference only).',
-        yet_new: `Leads of Total leads nobody has contacted since they came into the window: no call, no stage change and no course status change since the lead was created${f.basis === 'created' ? '' : ', or since its last touch in the range when that is later'}${yetDays ? `, ${yetDays} or more days ago` : ''}. New and Converted = current LM stage. Revised to New = every other stage: worked before, came back, not contacted since.`,
+        yet_new: `Yet to connect = leads in Total leads with no call, no stage change and no course status change since they were created${f.basis === 'created' ? '' : ', or since their last touch in the dates if that is later'}${yetDays ? `, ${yetDays} or more days ago` : ''}. New and Converted = the lead's current stage. Revised to New = any other stage: worked before, came back, not contacted since.`,
         stage_react: 'Lost = Not Willing Now, Disqualified or P2 Completed. Counts the lost leads that got a new touch after entering that stage. "Of N lost leads" = those three stages in the LM funnel.',
         stage_conv_unpaid: 'Leads in stage Converted with no valid payment.',
         paid_other_stage: 'Leads that paid but are not in stage Converted.',

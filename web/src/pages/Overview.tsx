@@ -208,7 +208,7 @@ export default function Overview() {
       </div>
 
       <div className="grid gap-4 xl:grid-cols-2">
-        <ChartCard title="Yet to connect" tone="tone-violet" subtitle={`leads of Total leads not contacted since ${f.basis === 'created' ? 'they were created' : 'they were created or last touched'}${yetDays ? ` · ${yetDays}+ days ago` : ''}`}
+        <ChartCard title="Yet to connect" tone="tone-violet" subtitle={`Total leads with no contact since ${f.basis === 'created' ? 'they were created' : 'they were created or last touched in the dates, whichever is later'}${yetDays ? `, ${yetDays} or more days ago` : ''}`}
           loading={q.isLoading} error={q.error} rows={k?.yet_new_by ?? []} height={240} help={def.yet_new}
           actions={<div className="flex items-center gap-1 text-[11px] text-ink-2">
             <span>Days</span>
