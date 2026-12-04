@@ -103,6 +103,44 @@ export function HBars({ data, format = fmtInt, secondaryLabel, secondaryFormat =
   );
 }
 
+// ---------------------------------------------------------------- horizontal stacked bars (user, 2026-12-03: "keep this sideways"):
+// one row per category, the parts side by side in one bar, the total at the end, legend on top
+export function HStackBars({ data, bars, format = fmtInt, onClick, maxLabel = 44 }: {
+  data: (Record<string, unknown> & { key: string })[]; bars: { key: string; label: string }[]; format?: (v: number) => string; onClick?: (key: string) => void; maxLabel?: number;
+}) {
+  const { ramp, ink } = useTheme();
+  const shades = ramp(bars.length);
+  const rows = data.map((d) => ({ ...d, _total: bars.reduce((s, b) => s + (Number(d[b.key]) || 0), 0) }));
+  const h = Math.max(110, rows.length * 22);
+  const labelW = Math.min(280, Math.max(70, Math.ceil(Math.max(...rows.map((d) => textWidth(String(d.key ?? '').slice(0, maxLabel))), 30)) + 16));
+  const last = bars.length - 1;
+  return (
+    <div className="flex h-full flex-col">
+      <div className="mb-1 flex flex-wrap gap-3 text-[11px] text-ink-3">
+        {bars.map((b, i) => <span key={b.key} className="inline-flex items-center gap-1"><span className="inline-block h-2 w-2 rounded-full" style={{ background: shades[i] }} />{b.label}</span>)}
+      </div>
+      <div className="min-h-0 flex-1 overflow-y-auto">
+        <ResponsiveContainer width="100%" height="100%" minHeight={h}>
+          <BarChart data={rows} layout="vertical" margin={{ top: 2, right: 56, left: 8, bottom: 2 }} barCategoryGap={3}>
+            <CartesianGrid horizontal={false} stroke={ink.grid} />
+            <XAxis type="number" {...axis} tickFormatter={fmtCompact} hide />
+            <YAxis type="category" dataKey="key" {...axis} width={labelW} interval={0}
+              tick={({ x, y, payload }: { x: number; y: number; payload: { value: string } }) => { const v = String(payload.value ?? ''); return <text x={x - 4} y={y} dy={3.5} textAnchor="end" fontSize={10} fill={ink.secondary}><title>{v}</title>{v.length > maxLabel ? `${v.slice(0, maxLabel - 1)}…` : v}</text>; }} />
+            <Tooltip cursor={{ fill: ink.grid, opacity: 0.4 }} content={<Tip rows={(d) => [...bars.map((b) => [b.label, format(Number(d[b.key]) || 0)] as [string, string]), ['Total', format(d._total as number)]]} />} />
+            {bars.map((b, i) => (
+              <Bar key={b.key} dataKey={b.key} name={b.label} stackId="s" fill={shades[i]} maxBarSize={18} isAnimationActive={false}
+                radius={i === last ? [0, 6, 6, 0] : i === 0 ? [6, 0, 0, 6] : 0}
+                onClick={(d) => onClick?.(String((d as Record<string, unknown>).key))} cursor={onClick ? 'pointer' : undefined}>
+                {i === last && <LabelList dataKey="_total" position="right" formatter={(v: number) => format(v)} style={{ fontSize: 10, fill: ink.secondary }} />}
+              </Bar>
+            ))}
+          </BarChart>
+        </ResponsiveContainer>
+      </div>
+    </div>
+  );
+}
+
 // ---------------------------------------------------------------- vertical bars + optional line on a second panel
 export function VBars({ data, xKey, bars, format = fmtInt, onClick, stacked, minBarWidth = 34 }: { data: Record<string, unknown>[]; xKey: string; bars: { key: string; label: string }[]; format?: (v: number) => string; onClick?: (key: string) => void; stacked?: boolean; minBarWidth?: number }) {
   const { series, ramp, ink } = useTheme();

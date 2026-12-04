@@ -3,7 +3,7 @@ import { DRAFT_PAGES } from '../components/AppShell';
 import { ChartCard } from '../components/ChartCard';
 import { DataTable, type Col } from '../components/DataTable';
 import { KpiTile } from '../components/KpiTile';
-import { DailyLines, HBars, Heatmap, VBars } from '../charts';
+import { DailyLines, HBars, HStackBars, Heatmap } from '../charts';
 import { CardSearch, Icon, Note, PageHeader, Segmented } from '../components/ui';
 import { useApi } from '../lib/api';
 import { toggleFocus, useCallFilters, useFocus } from '../lib/callFilters';
@@ -124,19 +124,20 @@ type BdeRow = Split & { code: string; bde: string };
 type ActivityResponse = {
   kpis: { actions: number; ok: number; missing: number; ok_pct: number | null; dial_needed: number; dial_ok: number; dial_ok_pct: number | null; connect_needed: number; connect_ok: number;
     connect_ok_pct: number | null; dialed_not_connected: number; not_on_callyzer: number; not_linked_admin: number; not_linked_staff: number; no_phone: number; bdes: number;
-    cz_days: number; cz_not_logged: number; sf_days: number; sf_no_call: number };
+    log: { calls: number; all_calls: number; later_not_logged: number; logged: number; not_logged: number; before_only: number; task: number; stage: number; ic: number; conn: number; conn_not_logged: number } };
   act_by: string; by_value: ActRow[]; by_bde: BdeRow[]; logging: LogRow[]; rules: { window: string; dial: string; connect: string; logging: string; differ: string };
 };
-type LogRow = { code: string; bde: string | null; cz_days: number; cz_not_logged: number; logged_pct: number | null; sf_days: number; sf_no_call: number; real_pct: number | null };
+type LogRow = { code: string; bde: string | null; calls: number; not_logged: number; logged_pct: number | null; conn: number; conn_not_logged: number; conn_logged_pct: number | null };
 const LOG_COLS: Col<LogRow>[] = [
   { key: 'bde', header: 'BDE', render: (v, r) => <span className="block min-w-[9rem] max-w-[14rem] whitespace-normal leading-snug">{String(v ?? r.code)}</span> },
   { key: 'code', header: 'Employee id' },
-  { key: 'cz_days', header: 'Called (Callyzer)', bar: true, tip: 'Lead-days with an outgoing call by this BDE.' },
-  { key: 'logged_pct', header: 'Logged in Salesforce', render: (v) => okPill(v), tip: 'Share of those call days with a Salesforce task by the BDE.' },
-  { key: 'cz_not_logged', header: 'Not logged', tip: 'Call days with no Salesforce task.' },
-  { key: 'sf_days', header: 'Logged (Salesforce)', tip: 'Lead-days with a Salesforce task by this BDE.' },
-  { key: 'real_pct', header: 'With a real call', render: (v) => okPill(v), tip: 'Share of those task days with an outgoing call that day.' },
-  { key: 'sf_no_call', header: 'No real call', tip: 'Task days with no outgoing call that day.' },
+  // check 2 is the reverse of check 1, counted in calls (user, 2026-12-04)
+  { key: 'calls', header: 'Calls', bar: true, tip: 'Outgoing calls by this BDE, connected or not. Each lead once per day.' },
+  { key: 'logged_pct', header: 'Logged after the call', render: (v) => okPill(v), tip: 'Share of those calls with a task, stage change or IC status change later that day.' },
+  { key: 'not_logged', header: 'Calls with nothing logged', tip: 'Calls with nothing logged on the lead later that day.' },
+  { key: 'conn', header: 'Connected calls', tip: 'Calls that connected.' },
+  { key: 'conn_logged_pct', header: 'Logged after a connect', render: (v) => okPill(v), tip: 'Share of the connected calls with something logged later that day.' },
+  { key: 'conn_not_logged', header: 'Connected, nothing logged', tip: 'The BDE spoke to the lead, but logged nothing on it later that day.' },
 ];
 const KIND_LABEL: Record<string, string> = { stage: 'Lead stage', ic: 'IC status', task: 'Follow-up task' };
 const okPill = (v: unknown) => { if (v == null) return '–'; const n = v as number; return <span className={`rounded-full px-2 py-0.5 text-[11px] font-semibold ${n >= 90 ? 'bg-emerald-100 text-emerald-800' : n >= 70 ? 'bg-amber-100 text-amber-800' : 'bg-red-100 text-red-800'}`}>{fmtPct(n, 0)}</span>; };
@@ -276,7 +277,6 @@ export default function Calls() {
   const [cmpB, setCmpB] = useState<string>(() => defaultPeriods('month')[1]);
   // Talk time card (user, 2026-12-03): converted leads only, the last 3 to 14 days before paying, any date
   const [talkDays, setTalkDays] = useState<'3' | '7' | '10' | '14'>('14');
-  const [recentDays, setRecentDays] = useState<'3' | '7' | '14' | '30'>('7');
   const [cmpSearch, setCmpSearch] = useState('');
 
   // bar / row picks narrow the whole page; the tiles then open the narrowed lists (user, 2026-12-01)
@@ -284,7 +284,7 @@ export default function Calls() {
   const pickBar = (label: string, dim: string, value: string) => toggleFocus({ dim, value, label });
   const callParams = {
     focus: focus.length ? JSON.stringify(focus.map((x) => [x.dim, x.value])) : '',
-    ...params, cbasis: cf.basis, called: cf.called, ctype: cf.callType, conv_on: 'connected', talk_days: talkDays, recent_days: recentDays,
+    ...params, cbasis: cf.basis, called: cf.called, ctype: cf.callType, conv_on: 'connected', talk_days: talkDays,
     eff_calls: cf.effCalls, eff_conn: cf.effConn === 'any' ? '0' : cf.effConn,
     dim_by: srcBy, dim_split: split === 'none' ? '' : split, cmp_by: cmpBy,
   };
@@ -321,6 +321,7 @@ export default function Calls() {
   const actRows = useMemo(() => [...(ad?.by_value ?? [])].filter((r) => r.missing > 0).sort((a, b) => b.missing - a.missing), [ad]);
   const [actAll, setActAll] = useState(false);
   const [logSearch, setLogSearch] = useState('');
+  const lg = ad?.kpis.log;   // check 2 totals (sql/076)
   const logRows = useMemo(() => { const s = logSearch.trim().toLowerCase(); return (ad?.logging ?? []).filter((r) => !s || `${r.bde ?? ''} ${r.code}`.toLowerCase().includes(s)); }, [ad, logSearch]);
   const d = q.data?.data;
   // the two Compare periods: their own dates, every other filter as on the page
@@ -375,7 +376,6 @@ export default function Calls() {
   const talk = ordered('talk', d?.talk);
   const talkHours = talk.reduce((s, r) => s + (r.hours ?? 0), 0);
   const missed = ordered('missed', d?.missed);
-  const pnc = ordered('pnc', d?.paid_no_connect);
   const ct = d?.call_types;
   // #3 #4 splits: each lead once (out only / in only / both); calls by type
   const callSplit = ct ? [{ label: 'Outgoing', value: fmtInt(ct.outgoing), onClick: () => openLeads('Leads with an outgoing call', 'outgoing') }, { label: 'Incoming', value: fmtInt(ct.incoming), onClick: () => openLeads('Leads who called in and were answered', 'incoming') }, { label: 'Missed', value: fmtInt(ct.missed), title: 'missed, rejected or blocked calls from leads', onClick: () => openLeads('Leads with a missed call', 'missed') }] : undefined;
@@ -471,16 +471,16 @@ export default function Calls() {
       </>}
 
       {isCall && (
-        <div className="grid gap-4 xl:grid-cols-2">
-          <ChartCard title="Calls by result" tone="tone-brand" subtitle="Every call with the lead: Sales calling out, and the lead calling in." {...common} rows={d?.results ?? []} height={6 * 28 + 16}
+        <div className="grid gap-4 lg:grid-cols-2">
+          <ChartCard title="Calls by result" tone="tone-brand" subtitle="Every call with the lead: Sales calling out, and the lead calling in." {...common} rows={d?.results ?? []} height={260}
             help="Outgoing = Sales called the lead (connected = it got through). Incoming = the lead called and Sales picked up. Missed = the lead called and nobody picked up; rejected and blocked count too.">
             <HBars colorful data={bars(ordered('results', d?.results))} valueLabel="Calls" onClick={(x) => pickBar(`Call result: ${x}`, 'results', x)} />
           </ChartCard>
           {/* split by call type (user, 2026-12-03): outgoing, answered incoming, missed, stacked */}
           <ChartCard title="Calls by class" tone="tone-violet" subtitle="Calls by the lead's class, split by type. Click a bar to filter." {...common} rows={d?.by_class ?? []} height={260}
             help="Outgoing = Sales called the lead. Incoming = the lead called and Sales picked up. Missed = the lead called and nobody picked up. Class = the class on the lead. The 14 classes with most calls.">
-            <VBars stacked data={[...(d?.by_class ?? [])].sort((a, b) => b.value - a.value).slice(0, 14).map((r) => ({ key: r.key, outgoing: r.outgoing ?? 0, incoming: r.incoming ?? 0, missed: r.missed ?? 0 }))}
-              xKey="key" bars={[{ key: 'outgoing', label: 'Outgoing' }, { key: 'incoming', label: 'Incoming' }, { key: 'missed', label: 'Missed' }]} onClick={(x) => pickBar(`Class: ${x}`, 'class', x)} />
+            <HStackBars data={[...(d?.by_class ?? [])].sort((a, b) => b.value - a.value).slice(0, 14).map((r) => ({ key: r.key, outgoing: r.outgoing ?? 0, incoming: r.incoming ?? 0, missed: r.missed ?? 0 }))}
+              bars={[{ key: 'outgoing', label: 'Outgoing' }, { key: 'incoming', label: 'Incoming' }, { key: 'missed', label: 'Missed' }]} onClick={(x) => pickBar(`Class: ${x}`, 'class', x)} />
           </ChartCard>
         </div>
       )}
@@ -509,7 +509,7 @@ export default function Calls() {
           <ul className="shrink-0 space-y-1 rounded-xl border border-line bg-surface-2 px-3 py-2 text-[11px] leading-snug text-ink-3 lg:w-56">
             <li><b className="text-ink-2">Touch point</b> = last touch before the lead's last Sales call. Any date, even before the page's dates.</li>
             <li><b className="text-ink-2">Converted lead</b>: its last call up to the payment day.</li>
-            <li><b className="text-ink-2">No Sales call</b> (converted: none up to the payment day) = (no touch).</li>
+            <li><b className="text-ink-2">No touch</b> = the lead had no Sales call, or a paid lead had no Sales call by the day it paid, or no touch came before the call.</li>
             <li><b className="text-ink-2">App touch</b>: no credit if an outgoing Sales call connected in the 5 days before the install.</li>
             <li><b className="text-ink-2">Each lead</b> once. Calls are matched by the last 10 digits of the number.</li>
             <li><b className="text-ink-2">Avg connected calls</b> = payment day and the 7 days before it.</li>
@@ -517,8 +517,8 @@ export default function Calls() {
         </div>
       </ChartCard>
 
-      {/* one row of three (user, 2026-11-30) */}
-      <div className="grid gap-4 xl:grid-cols-3">
+      {/* one row of two (user, 2026-12-03: Paid without a connected call removed) */}
+      <div className="grid gap-4 lg:grid-cols-2">
         {/* converted leads only, the last 3–14 days before paying, any date (user, 2026-12-03; the All leads view was removed) */}
         <ChartCard title="Talk time before conversion" tone="tone-teal" {...commonRest} rows={talk} height={6 * 28 + 16}
           subtitle={`How much the ${fmtInt(talk.reduce((a, r) => a + r.value, 0))} converted leads talked with Sales in the ${talkDays} days before paying.`}
@@ -528,12 +528,6 @@ export default function Calls() {
             const convTotal = talk.reduce((a, r) => a + r.value, 0);
             return <HBars colorful data={talk.map((r) => ({ key: r.key, value: r.value, secondary: convTotal ? (r.value / convTotal) * 100 : undefined }))} valueLabel="Converted leads" secondaryLabel="Share of converted" onClick={(x) => pickBar(`Talk time: ${x}`, 'talk', x)} />;
           })()}
-        </ChartCard>
-        <ChartCard title="Paid without a connected call" tone="tone-orange" {...commonRest} rows={pnc} height={5 * 28 + 16}
-          subtitle={`${fmtInt(pnc.reduce((a, r) => a + r.value, 0))} leads paid though no call with them connected in these dates.`}
-          actions={<Segmented size="xs" value={recentDays} onChange={setRecentDays} options={[{ value: '3', label: '3 d' }, { value: '7', label: '7 d' }, { value: '14', label: '14 d' }, { value: '30', label: '30 d' }]} />}
-          help="Paid, with no connected Sales call since the lead came in (Call date basis: inside the dates). Connected before = a connected call before the lead came in, as far back as Callyzer goes (16 Oct 2026). Called in the last N days = tried, never got through. No call in the N days = the last try was earlier. Called only after paying = first call came after the payment. Never called = no Sales call at all.">
-          <HBars colorful data={bars(pnc)} valueLabel="Leads" onClick={(x) => pickBar(`Paid, not connected: ${x}`, 'pnc', x)} />
         </ChartCard>
         <ChartCard title="Missed calls from leads" tone="tone-red" subtitle={`${fmtInt(missed.reduce((s, r) => s + r.value, 0))} calls from leads went unanswered. How soon Sales called back.`} {...commonRest} rows={missed} height={5 * 28 + 16}
           help="Missed = the lead called and nobody picked up; rejected and blocked count too. Called back = the next outgoing Sales call to that number, by anyone. 24 h = 24 hours from the missed call.">
@@ -632,6 +626,21 @@ export default function Calls() {
         <h2 className="text-base font-extrabold tracking-tight">BDE activity check</h2>
         <p className="text-[12px] text-ink-3">Two checks, one each way. They count different things, so their numbers do not match.</p>
       </div>
+      {/* the two checks side by side (user, 2026-12-03: "difference between these two is still unclear") */}
+      <div className="overflow-x-auto rounded-xl border border-line bg-surface">
+        <table className="w-full text-[12px]">
+          <thead className="bg-surface-2 text-ink-3">
+            <tr><th className="px-3 py-1.5 text-left font-medium"></th><th className="px-3 py-1.5 text-left font-medium">1 · No call before the action</th><th className="px-3 py-1.5 text-left font-medium">2 · Calls with nothing logged</th></tr>
+          </thead>
+          <tbody className="text-ink-2">
+            {/* check 2 is the reverse of check 1 (user, 2026-12-04) */}
+            <tr className="border-t border-line"><td className="px-3 py-1 font-medium text-ink">Starts from</td><td className="px-3 py-1">Each Salesforce action: stage changes, IC statuses, and tasks with a follow-up reason</td><td className="px-3 py-1">Each outgoing call, connected or not. Incoming calls are not logged, so they are left out.</td></tr>
+            <tr className="border-t border-line"><td className="px-3 py-1 font-medium text-ink">Counts</td><td className="px-3 py-1">Actions. Three on one lead in a day = 3.</td><td className="px-3 py-1">Calls, once per lead per day. Five calls to one lead in a day = 1.</td></tr>
+            <tr className="border-t border-line"><td className="px-3 py-1 font-medium text-ink">Looks for</td><td className="px-3 py-1">A call in Callyzer: a dial, or a connected call, depending on the action</td><td className="px-3 py-1">Anything logged in Salesforce: a task, a stage change or an IC status change</td></tr>
+            <tr className="border-t border-line"><td className="px-3 py-1 font-medium text-ink">When</td><td className="px-3 py-1">Earlier the same day, before the action</td><td className="px-3 py-1">Later the same day, after the call. Up to 1 minute before it also counts.</td></tr>
+          </tbody>
+        </table>
+      </div>
       <div className="rounded-xl border border-line bg-surface-2 px-3 py-2 text-[12px] text-ink-2">
         <b className="text-ink">1 · Salesforce → Callyzer.</b> For every Salesforce action that needs a call (a stage change, an IC status, a follow-up task): did the BDE who made it call the lead earlier that day? {ad?.rules.window ?? ''}
       </div>
@@ -673,19 +682,22 @@ export default function Calls() {
       </ChartCard>
       {/* the other way: Callyzer calls against Salesforce logs */}
       <div className="rounded-xl border border-line bg-surface-2 px-3 py-2 text-[12px] text-ink-2">
-        <b className="text-ink">2 · Callyzer → Salesforce.</b> For every day a BDE called a lead: did that BDE log a task on the lead that day? And for every day with a task: was there a real outgoing call that day? Counted in lead-days (one BDE, one lead, one day).
-        <span className="mt-1 block text-ink-3">{ad?.rules.differ ?? ''}</span>
+        <b className="text-ink">2 · Callyzer → Salesforce.</b> The reverse of check 1. For every outgoing call a BDE made to a lead: did that BDE log anything on the lead in Salesforce later that day? A task, a stage change or an IC status change all count.
+        <br /><b className="text-ink">Calls count once per lead, per BDE, per day.</b> Four calls to one lead in a day = 1, since one log covers them.
       </div>
       <div className="grid grid-cols-2 gap-4 sm:grid-cols-4">
-        <KpiTile tone="tone-teal" icon={<Icon.Spark />} title="Called (Callyzer)" value={fmtInt(ad?.kpis.cz_days ?? 0)} sub="lead-days with an outgoing Sales call" def={ad?.rules.logging} />
-        <KpiTile tone="tone-red" icon={<Icon.Spark />} title="Calls not logged" value={fmtInt(ad?.kpis.cz_not_logged ?? 0)} sub={`${pctR(ad?.kpis.cz_days ? (100 * ad.kpis.cz_not_logged) / ad.kpis.cz_days : null)} of call days have no Salesforce task`} def={ad?.rules.logging} />
-        <KpiTile tone="tone-brand" icon={<Icon.Check />} title="Logged (Salesforce)" value={fmtInt(ad?.kpis.sf_days ?? 0)} sub="lead-days with a task by the BDE" def={ad?.rules.logging} />
-        <KpiTile tone="tone-amber" icon={<Icon.Users />} title="Logged, no real call" value={fmtInt(ad?.kpis.sf_no_call ?? 0)} sub={`${pctR(ad?.kpis.sf_days ? (100 * ad.kpis.sf_no_call) / ad.kpis.sf_days : null)} of task days show no outgoing call`} def={ad?.rules.logging} />
+        {/* check 2 = the reverse of check 1: calls, once per lead per BDE per day (user, 2026-12-04) */}
+        <KpiTile tone="tone-brand" icon={<Icon.Spark />} title="Calls checked" value={fmtInt(lg?.calls ?? 0)} sub={lg?.all_calls ? `Each lead once per day, out of ${fmtInt(lg.all_calls)} outgoing calls.` : 'Each lead once per day.'} def={ad?.rules.logging} />
+        <KpiTile tone="tone-green" icon={<Icon.Check />} title="Logged after the call" value={pctR(lg?.calls ? (100 * lg.logged) / lg.calls : null)} sub={`${fmtInt(lg?.logged ?? 0)} calls had something logged after them`} def={ad?.rules.logging}
+          split={lg ? [{ label: 'Task', value: fmtInt(lg.task), title: 'a task logged after the call' }, { label: 'Stage', value: fmtInt(lg.stage), title: 'a stage change after the call' }, { label: 'IC status', value: fmtInt(lg.ic), title: 'an IC status change after the call' }] : undefined} />
+        <KpiTile tone="tone-red" icon={<Icon.Spark />} title="Calls with nothing logged" value={fmtInt(lg?.not_logged ?? 0)} sub={`${pctR(lg?.calls ? (100 * lg.not_logged) / lg.calls : null)} of the calls checked. Once per lead, per day.`} def={ad?.rules.logging}
+          split={lg ? [{ label: 'Logged before the call only', value: fmtInt(lg.before_only), title: 'something was logged that day, but over a minute before the calls' }] : undefined} />
+        <KpiTile tone="tone-amber" icon={<Icon.Users />} title="Connected calls, nothing logged" value={fmtInt(lg?.conn_not_logged ?? 0)} sub={`${pctR(lg?.conn ? (100 * lg.conn_not_logged) / lg.conn : null)} of the ${fmtInt(lg?.conn ?? 0)} connected calls. Once per lead, per day.`} def="The BDE spoke to the lead, but logged nothing on it after the call that day." />
       </div>
       <ChartCard title="Callyzer calls vs Salesforce logs" tone="tone-blue" isTable fitContent rows={logRows} columns={LOG_COLS} height={260} loading={qa.isLoading} error={qa.error} onRetry={qa.refetch}
-        subtitle="Per BDE: call days with no task logged, and task days with no real call. Largest gaps first." help={ad?.rules.logging}
+        subtitle="Per BDE: calls, and calls with nothing logged after them. Each lead once per day. Largest gaps first." help={ad?.rules.logging}
         actions={<CardSearch value={logSearch} onChange={setLogSearch} count={logRows.length} placeholder="Find a BDE…" />}>
-        <DataTable rows={logSearch.trim() ? logRows : logRows.slice(0, 15)} columns={LOG_COLS} compact maxHeight="100%" initialSort={{ id: 'cz_not_logged', desc: true }} />
+        <DataTable rows={logSearch.trim() ? logRows : logRows.slice(0, 15)} columns={LOG_COLS} compact maxHeight="100%" initialSort={{ id: 'not_logged', desc: true }} />
       </ChartCard>
 
       {bdeAll && (

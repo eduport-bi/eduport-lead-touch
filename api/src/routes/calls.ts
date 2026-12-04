@@ -271,7 +271,7 @@ async function runCalls(sql: Sql, f: Filters, periods: Periods, q: Record<string
     // only the Compare rows (that card used to run the whole calculation twice, once per period). No part = everything (lists, exports).
     const PARTS: Record<string, string[]> = {
       top: ['kpis', 'reasons', 'by_calls', 'by_connected', 'first_call', 'attempts', 'results', 'by_class', 'call_types'],
-      rest: ['dims', 'talk', 'missed', 'unanswered', 'heat', 'daily', 'paid_no_connect'],
+      rest: ['dims', 'talk', 'missed', 'unanswered', 'heat', 'daily'],   // paid_no_connect: card removed (user, 2026-12-03)
       compare: ['compare', 'kpis'],   // kpis: the card's Total row
     };
     const part = PARTS[q.part ?? ''] ? q.part! : null;
@@ -337,8 +337,9 @@ async function runCalls(sql: Sql, f: Filters, periods: Periods, q: Record<string
                COALESCE(ca.calls, 0) AS calls, COALESCE(ca.conn, 0) AS conn, COALESCE(ca.conn_calls, 0) AS conn_calls, COALESCE(ca.talk_conv, 0) AS talk, COALESCE(ca.conn_conv, 0) AS conn_conv, ca.longest,
                ca.first_call, ca.first_conn_n, COALESCE(ca.missed, 0) AS missed, COALESCE(ca.out_calls, 0) AS out_calls, COALESCE(ca.out_conn, 0) AS out_conn,
                (l.first_pay IS NOT NULL AND l.first_pay >= (l.came_in AT TIME ZONE 'Asia/Kolkata')::date) AS paid,
-               -- #6: converted = paid, and (by default) reached on a connected call
-               (l.first_pay IS NOT NULL AND l.first_pay >= (l.came_in AT TIME ZONE 'Asia/Kolkata')::date ${convConnected ? sql`AND COALESCE(ca.conn, 0) > 0` : sql``}) AS converted,
+               -- #6: converted = paid, and (by default) a connected call by the end of the payment day (2026-12-03: was any connected call,
+               -- after paying too, which counted 122 of 944 paid leads of Nov whose only connect came after the payment)
+               (l.first_pay IS NOT NULL AND l.first_pay >= (l.came_in AT TIME ZONE 'Asia/Kolkata')::date ${convConnected ? sql`AND COALESCE(ca.conn_before_pay, 0) > 0` : sql``}) AS converted,
                COALESCE(ca.in_calls, 0) AS in_calls, COALESCE(ca.in_conn, 0) AS in_conn, ca.last_before_pay, COALESCE(ca.missed_nocb, 0) AS missed_nocb,
                -- the credited touch is the last touch up to this moment (user, 2026-12-03): the lead's last counted Sales call (a converted lead: its
                -- last one up to the payment day). No such call = NULL = no touch (user, 2026-12-03: "those with no call get no touch")
@@ -474,8 +475,8 @@ async function runCalls(sql: Sql, f: Filters, periods: Periods, q: Record<string
           : 'Calls = Sales calls with the lead from the moment it was created until today.',
         // (user, 2026-12-03: "connected = converted" read as one thing) two conditions, said plainly
         converted: convConnected
-          ? 'Converted = the lead paid on or after the day it came in, and had at least one connected Sales call. Conv % = converted ÷ connected leads.'
-          : 'Converted = the lead paid on or after the day it came in. Conv % = converted ÷ leads.',
+          ? 'Converted = the lead\'s first payment came on or after the day it came in, and a Sales call connected on or before the payment day. Conv % = converted ÷ connected leads.'
+          : 'Converted = the lead\'s first payment came on or after the day it came in. Conv % = converted ÷ leads.',
         // the viewer's own rule from the filter pane; there is no standard one (user, 2026-12-03)
         effort: `Enough effort = ${[effCalls === null ? null : `${effCalls} or more calls made`, effConn === null ? null : effConn ? `a connected call of ${effConn >= 60 ? `${effConn / 60} min` : `${effConn} s`} or more` : 'any connected call'].filter(Boolean).join(', or ')}. You set this rule in the filter pane.`,
         connected: 'Connected = a call that Callyzer marks as connected. Never connected = called at least once, but no call connected either way.',
@@ -538,9 +539,16 @@ calls.get('/calls/activity', (c) =>
       r AS (SELECT ev.*, CASE WHEN ev.need = 'dial' THEN ev.dialed ELSE ev.connected END AS ok, s.name AS bde
             FROM ev LEFT JOIN s ON s.code = ev.code WHERE ev.linked AND ev.phone_key IS NOT NULL),
       cmpd AS MATERIALIZED (
-        SELECT d.* FROM analytics.mv_bde_call_days d
+        -- check 2 = the reverse of check 1 (user, 2026-12-04, sql/076): outgoing calls, counted ONCE per lead, per BDE, per day ("count calls,
+        -- but once per lead on any day"). Logged = something logged after a call that day (= after the day's first call).
+        SELECT d.code, d.phone_key, d.day, count(*)::int AS n_calls,
+               bool_or(d.logged) AS logged, bool_or(d.logged_task) AS logged_task, bool_or(d.logged_stage) AS logged_stage, bool_or(d.logged_ic) AS logged_ic,
+               bool_or(d.connected) AS connected, bool_or(d.logged_before) AS logged_before,
+               (bool_or(d.logged) AND NOT bool_and(d.logged)) AS later_not_logged   -- logged after an earlier call, nothing after a later one
+        FROM analytics.mv_bde_call_log d
         WHERE d.day BETWEEN ${p.from} AND ${p.to}
-          AND EXISTS (SELECT 1 FROM analytics.mv_lead_lite l WHERE l.phone_key = d.phone_key AND l.phone_valid AND ${newLeadWhere(sql, f, null)}))
+          AND EXISTS (SELECT 1 FROM analytics.mv_lead_lite l WHERE l.phone_key = d.phone_key AND l.phone_valid AND ${newLeadWhere(sql, f, null)})
+        GROUP BY d.code, d.phone_key, d.day)
       SELECT
         (SELECT row_to_json(x) FROM (SELECT count(*)::int AS actions, count(*) FILTER (WHERE ok)::int AS ok,
                 count(*) FILTER (WHERE need = 'dial')::int AS dial_needed, count(*) FILTER (WHERE need = 'dial' AND ok)::int AS dial_ok,
@@ -551,11 +559,16 @@ calls.get('/calls/activity', (c) =>
                 (SELECT count(*) FROM ev WHERE NOT ev.linked AND NOT ev.is_admin)::int AS not_linked_staff,
                 (SELECT count(*) FROM ev WHERE ev.linked AND ev.phone_key IS NULL)::int AS no_phone,
                 count(DISTINCT code)::int AS bdes,
-                (SELECT count(*) FROM cmpd WHERE called)::int AS cz_days, (SELECT count(*) FROM cmpd WHERE called AND NOT logged)::int AS cz_not_logged,
-                (SELECT count(*) FROM cmpd WHERE logged)::int AS sf_days, (SELECT count(*) FROM cmpd WHERE logged AND NOT called)::int AS sf_no_call FROM r) x) AS kpis,
+                -- check 2: calls, once per lead per BDE per day (user, 2026-12-04)
+                (SELECT row_to_json(y) FROM (SELECT count(*)::int AS calls, COALESCE(sum(n_calls), 0)::int AS all_calls, count(*) FILTER (WHERE logged)::int AS logged,
+                        count(*) FILTER (WHERE later_not_logged)::int AS later_not_logged,
+                        count(*) FILTER (WHERE NOT logged)::int AS not_logged, count(*) FILTER (WHERE NOT logged AND logged_before)::int AS before_only,
+                        count(*) FILTER (WHERE logged_task)::int AS task, count(*) FILTER (WHERE logged_stage)::int AS stage, count(*) FILTER (WHERE logged_ic)::int AS ic,
+                        count(*) FILTER (WHERE connected)::int AS conn, count(*) FILTER (WHERE connected AND NOT logged)::int AS conn_not_logged FROM cmpd) y) AS log
+                FROM r) x) AS kpis,
         (SELECT COALESCE(json_agg(x), '[]') FROM (
-           SELECT cmpd.code, max(s.name) AS bde, count(*) FILTER (WHERE called)::int AS cz_days, count(*) FILTER (WHERE called AND NOT logged)::int AS cz_not_logged,
-                  count(*) FILTER (WHERE logged)::int AS sf_days, count(*) FILTER (WHERE logged AND NOT called)::int AS sf_no_call
+           SELECT cmpd.code, max(s.name) AS bde, count(*)::int AS calls, count(*) FILTER (WHERE NOT logged)::int AS not_logged,
+                  count(*) FILTER (WHERE connected)::int AS conn, count(*) FILTER (WHERE connected AND NOT logged)::int AS conn_not_logged
            FROM cmpd LEFT JOIN s ON s.code = cmpd.code GROUP BY 1) x) AS logging,
         (SELECT COALESCE(json_agg(x), '[]') FROM (
            SELECT kind, need, count(*)::int AS actions, count(*) FILTER (WHERE ok)::int AS ok FROM r GROUP BY 1, 2) x) AS by_kind,
@@ -582,12 +595,12 @@ calls.get('/calls/activity', (c) =>
       act_by: actBy,
       by_value: withPct(row!.by_value as { key: string; actions: number; ok: number; dial_needed: number; dial_missed: number; connect_needed: number; connect_missed: number; dialed_only: number }[]),
       by_bde: withPct(row!.by_bde as { code: string; bde: string; actions: number; ok: number }[]).sort((a, b) => b.missing - a.missing),
-      logging: (row!.logging as { code: string; bde: string | null; cz_days: number; cz_not_logged: number; sf_days: number; sf_no_call: number }[])
-        .map((x) => ({ ...x, logged_pct: pct(x.cz_days - x.cz_not_logged, x.cz_days), real_pct: pct(x.sf_days - x.sf_no_call, x.sf_days) }))
-        .sort((a, b) => (b.cz_not_logged + b.sf_no_call) - (a.cz_not_logged + a.sf_no_call)),
+      logging: (row!.logging as { code: string; bde: string | null; calls: number; not_logged: number; conn: number; conn_not_logged: number }[])
+        .map((x) => ({ ...x, logged_pct: pct(x.calls - x.not_logged, x.calls), conn_logged_pct: pct(x.conn - x.conn_not_logged, x.conn) }))
+        .sort((a, b) => b.not_logged - a.not_logged),
       rules: {
         window: 'Counts = a call by the same BDE, to the lead, earlier the same day. A call after the action does not count.',
-        logging: 'Per BDE, lead and day. Not logged = a Callyzer call, but no Salesforce task. No real call = a task, but no outgoing call that day.',
+        logging: 'Calls count once per lead, per BDE, per day: four calls to one lead in a day = 1. A call = an outgoing Sales call, connected or not. Incoming calls are not logged, so they are left out. Logged = a task, a stage change or an IC status change by the same BDE on the lead, after a call that day. A log up to 1 minute before the call also counts, since the phone and Salesforce clocks differ slightly.',
         differ: 'The two checks count different things. The first counts actions, and only calls before them. The second counts task days, and any call that day.',
         dial: 'Needs a dial: stage New → Not Connected, or a DNP-type follow-up task.',
         connect: 'Needs a connect: any other stage change (not Converted), IC status Not Interested, Follow Up, May Buy Later or Ready To Pay, or any other follow-up task.',
