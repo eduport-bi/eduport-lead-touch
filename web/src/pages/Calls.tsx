@@ -7,7 +7,7 @@ import { DailyLines, HBars, HStackBars, Heatmap } from '../charts';
 import { CardSearch, Icon, Note, PageHeader, Segmented } from '../components/ui';
 import { useApi } from '../lib/api';
 import { toggleFocus, useCallFilters, useFocus } from '../lib/callFilters';
-import { useFilters, type ListDim } from '../lib/filters';
+import { encodeListValue, useFilters, type ListDim } from '../lib/filters';
 import { fmtDateTime, fmtInt, fmtPct } from '../lib/format';
 import { DrillDrawer, type Drill } from '../components/DrillDrawer';
 
@@ -34,7 +34,7 @@ type CallsResponse = {
   by_class: (Band & { connected: number; outgoing?: number; incoming?: number; missed?: number })[];
   unanswered: { key: string; never_reached: number; not_answered: number; missed: number }[];
   heat: { dow: number; hour: number; calls: number; connected: number }[];
-  daily: { d: string; calls: number; connected: number; conversions: number }[];
+  daily: { d: string; calls: number; connected: number; conversions: number; leads?: number }[];
   dims: { by: string; split: string | null; rows: MRow[] };
   compare: { by: string; rows: MRow[] };
   definitions: Record<string, string>;
@@ -112,7 +112,11 @@ const DIM_LABEL: Record<string, string> = {
 };
 /** card dims -> the filter-pane list they set when clicked */
 const FILTER_OF: Record<string, ListDim | undefined> = { touch_point: 'touch_point', medium: 'medium', campaign: 'campaign', lead_source: 'lead_source', class: 'class_group', owner: 'owner' };
+const d0Classes = (d: CallsResponse | undefined) => (d?.by_class ?? []).map((r) => r.key);
+const lists0 = (l: unknown) => l as Partial<Record<ListDim, string[]>>;
 const DOW = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
+/** "2026-12-01" -> "12-01 Tue" (the chart draws the weekday under the date) (the date is a calendar day, so read it in UTC) */
+const dowLabel = (iso: string) => `${iso.slice(5, 10)} ${DOW[(new Date(`${iso.slice(0, 10)}T00:00:00Z`).getUTCDay() + 6) % 7]}`;
 const HOURS = ['9', '10', '11', '12', '13', '14', '15', '16', '17', '18', '19', '20'];
 
 // ---- BDE activity check (2026-11-30): Salesforce actions that need a call, checked against Callyzer (GET /api/calls/activity)
@@ -121,25 +125,24 @@ type Split = { actions: number; ok: number; missing: number; ok_pct: number | nu
 type ActRow = Split & { key: string };
 type BdeRow = Split & { code: string; bde: string };
 type ActivityResponse = {
+  bdm: string | null;
   kpis: { actions: number; ok: number; missing: number; ok_pct: number | null; dial_needed: number; dial_ok: number; dial_ok_pct: number | null; connect_needed: number; connect_ok: number;
     connect_ok_pct: number | null; dialed_not_connected: number; not_on_callyzer: number; not_linked_admin: number; not_linked_staff: number; no_phone: number; bdes: number;
     log: { calls: number; all_calls: number; later_not_logged: number; logged: number; not_logged: number; before_only: number; task: number; stage: number; ic: number; conn: number; conn_not_logged: number } };
   act_by: string; by_value: ActRow[]; by_bde: BdeRow[]; logging: LogRow[]; rules: { window: string; dial: string; connect: string; logging: string; differ: string };
 };
-type LogRow = { code: string; bde: string | null; calls: number; not_logged: number; logged_pct: number | null; conn: number; conn_not_logged: number; conn_logged_pct: number | null };
+type LogRow = { code: string; bde: string | null; calls: number; not_logged: number; logged_pct: number | null; conn: number; conn_not_logged: number; conn_logged_pct: number | null; conn_nl_pct?: number | null };
 const LOG_COLS: Col<LogRow>[] = [
   { key: 'bde', header: 'BDE', render: (v, r) => <span className="block min-w-[9rem] max-w-[14rem] whitespace-normal leading-snug">{String(v ?? r.code)}</span> },
   { key: 'code', header: 'Employee id' },
   // check 2 is the reverse of check 1, counted in calls (user, 2026-12-04)
   { key: 'calls', header: 'Calls', bar: true, tip: 'Outgoing calls by this BDE, connected or not. Each lead once per day.' },
-  { key: 'logged_pct', header: 'Logged after the call', render: (v) => okPill(v), tip: 'Share of those calls with a task, stage change or IC status change later that day.' },
-  { key: 'not_logged', header: 'Calls with nothing logged', tip: 'Calls with nothing logged on the lead later that day.' },
+  // calls, then the connected calls with nothing logged: the all-calls gap was dropped (user, 2026-12-04)
   { key: 'conn', header: 'Connected calls', tip: 'Calls that connected.' },
-  { key: 'conn_logged_pct', header: 'Logged after a connect', render: (v) => okPill(v), tip: 'Share of the connected calls with something logged later that day.' },
   { key: 'conn_not_logged', header: 'Connected, nothing logged', tip: 'The BDE spoke to the lead, but logged nothing on it later that day.' },
+  { key: 'conn_nl_pct', header: 'Connected, nothing logged %', render: (v) => missPill(v), tip: 'Connected calls with nothing logged ÷ connected calls.' },
 ];
 const KIND_LABEL: Record<string, string> = { stage: 'Lead stage', ic: 'IC status', task: 'Follow-up task' };
-const okPill = (v: unknown) => { if (v == null) return '–'; const n = v as number; return <span className={`rounded-full px-2 py-0.5 text-[11px] font-semibold ${n >= 90 ? 'bg-emerald-100 text-emerald-800' : n >= 70 ? 'bg-amber-100 text-amber-800' : 'bg-red-100 text-red-800'}`}>{fmtPct(n, 0)}</span>; };
 const missPill = (v: unknown) => { if (v == null) return '–'; const n = v as number; return <span className={`rounded-full px-2 py-0.5 text-[11px] font-semibold ${n <= 10 ? 'bg-emerald-100 text-emerald-800' : n <= 30 ? 'bg-amber-100 text-amber-800' : 'bg-red-100 text-red-800'}`}>{fmtPct(n, 0)}</span>; };
 // issues only (user, 2026-12-03): the count, then its share of the actions that needed it; the Needed columns were dropped
 const SPLIT_COLS = [
@@ -276,6 +279,8 @@ export default function Calls() {
   // Talk time card (user, 2026-12-03): converted leads only, the last 3 to 14 days before paying, any date
   const [talkDays, setTalkDays] = useState<'3' | '7' | '10' | '14'>('14');
   const [cmpSearch, setCmpSearch] = useState('');
+  // Compare's own class (user, 2026-12-07): '' = the page's class filter; a class here replaces it for the two periods only
+  const [cmpClass, setCmpClass] = useState('');
 
   // bar / row picks narrow the whole page; the tiles then open the narrowed lists (user, 2026-12-01)
   const focus = useFocus();
@@ -310,7 +315,11 @@ export default function Calls() {
     extra: { ...callParams, cm, cdim, cval, ...more } });
   // the activity check reads the dates and lead filters only (not the call basis)
   const [actBy, setActBy] = useState('action');
-  const qa = useApi<ActivityResponse>('/calls/activity', { ...params, act_by: actBy }, { enabled: topDone && restNear });
+  // BDM (user, 2026-12-07): the BDE's "reports to" in Callyzer; narrows both checks to that BDM's team
+  const [bdm, setBdm] = useState('');
+  const qa = useApi<ActivityResponse>('/calls/activity', { ...params, act_by: actBy, ...(bdm ? { bdm } : {}) }, { enabled: topDone && restNear });
+  const qBdm = useApi<{ bdms: { code: string; name: string; bdes: number }[] }>('/calls/bdms', {});
+  const bdmList = qBdm.data?.data.bdms ?? [];
   const ad = qa.data?.data;
   const [bdeSearch, setBdeSearch] = useState('');
   const [bdeAll, setBdeAll] = useState(false);
@@ -320,12 +329,14 @@ export default function Calls() {
   const [actAll, setActAll] = useState(false);
   const [logSearch, setLogSearch] = useState('');
   const lg = ad?.kpis.log;   // check 2 totals (sql/076)
-  const logRows = useMemo(() => { const s = logSearch.trim().toLowerCase(); return (ad?.logging ?? []).filter((r) => !s || `${r.bde ?? ''} ${r.code}`.toLowerCase().includes(s)); }, [ad, logSearch]);
+  const logRows = useMemo(() => { const s = logSearch.trim().toLowerCase(); return (ad?.logging ?? []).filter((r) => !s || `${r.bde ?? ''} ${r.code}`.toLowerCase().includes(s)).map((r) => ({ ...r, conn_nl_pct: r.conn ? (100 * r.conn_not_logged) / r.conn : null })).sort((a, b) => b.conn_not_logged - a.conn_not_logged); }, [ad, logSearch]);
   const d = q.data?.data;
   // the two Compare periods: their own dates, every other filter as on the page
   const ra = periodRange(cmpKind, cmpA), rb = periodRange(cmpKind, cmpB);
-  const qA = useApi<CallsResponse>('/calls', { ...callParams, from: ra?.from ?? f.from, to: ra?.to ?? f.to, preset: 'custom', part: 'compare' }, { enabled: !!ra && topDone && restNear });
-  const qB = useApi<CallsResponse>('/calls', { ...callParams, from: rb?.from ?? f.from, to: rb?.to ?? f.to, preset: 'custom', part: 'compare' }, { enabled: !!rb && topDone && restNear });
+  const cmpParams = cmpClass ? { ...callParams, class_group: encodeListValue(cmpClass) } : callParams;
+  const qA = useApi<CallsResponse>('/calls', { ...cmpParams, from: ra?.from ?? f.from, to: ra?.to ?? f.to, preset: 'custom', part: 'compare' }, { enabled: !!ra && topDone && restNear });
+  const qB = useApi<CallsResponse>('/calls', { ...cmpParams, from: rb?.from ?? f.from, to: rb?.to ?? f.to, preset: 'custom', part: 'compare' }, { enabled: !!rb && topDone && restNear });
+  const cmpClasses = useMemo(() => [...new Set([...(d0Classes(q.data?.data)), ...(lists0(f.lists).class_group ?? [])])].filter((x) => x !== '(no class)').sort(), [q.data, f.lists]);
   const setKind = (k: CmpKind) => { const [a, b] = defaultPeriods(k); setCmpKind(k); setCmpA(a); setCmpB(b); };
 
   const k = d?.kpis;
@@ -546,18 +557,19 @@ export default function Calls() {
           colText={(c) => `${c}:00`} cellTitle={(r, c, v) => `${r} ${c}:00 · ${v == null ? 'too few calls' : `${v}% connected`} · ${fmtInt(heat.get(`${r}|${c}`)?.calls ?? 0)} calls`} />
       </ChartCard>
 
-      <ChartCard title="Calls per day" tone="tone-green" subtitle="Calls, answered calls and sales each day. Click a day to zoom in." {...commonRest} rows={d?.daily ?? []} height={260}
-        help="Calls = the page's Sales calls on that day, both ways. Connected = those that got through. Conversions = leads whose first payment was that day.">
+      <ChartCard title="Calls per day" tone="tone-green" subtitle="Calls, answered calls, leads created or touched, and sales each day. The calls are not only to these leads. Click a day to zoom in." {...commonRest} rows={d?.daily ?? []} height={260}
+        help="Calls = the page's Sales calls on that day, both ways. Connected = those that got through. Leads = leads created or touched that day, each lead once a day, with the page's lead filters. A day's calls can be to any lead, not only that day's leads. Conversions = leads whose first payment was that day.">
 
-        <DailyLines data={(d?.daily ?? []).map((r) => ({ ...r, d: r.d.slice(5) }))} xKey="d"
-          lines={[{ key: 'calls', label: 'Calls' }, { key: 'connected', label: 'Connected' }, { key: 'conversions', label: 'Conversions' }]}
-          onClick={(x) => { const row = (d?.daily ?? []).find((r) => r.d.slice(5) === x); if (row) set({ preset: 'custom', from: row.d, to: row.d }); }} />
+        {/* x axis = month-day with the weekday under it (user, 2026-12-07) */}
+        <DailyLines twoLineTicks data={(d?.daily ?? []).map((r) => ({ ...r, d: dowLabel(r.d) }))} xKey="d"
+          lines={[{ key: 'calls', label: 'Calls' }, { key: 'connected', label: 'Connected' }, { key: 'leads', label: 'Leads created or touched' }, { key: 'conversions', label: 'Conversions' }]}
+          onClick={(x) => { const row = (d?.daily ?? []).find((r) => dowLabel(r.d) === x); if (row) set({ preset: 'custom', from: row.d, to: row.d }); }} />
       </ChartCard>
 
       <ChartCard title="Compare" tone="tone-brand" rows={cmpCsv} columns={cmpCsvCols} isTable fitContent height={320} fileName="Compare"
         loading={!cmpSample && (qA.isLoading || qB.isLoading)} error={cmpSample ? null : qA.error ?? qB.error} onRetry={() => { qA.refetch(); qB.refetch(); }}
         subtitle={`Two periods side by side, by ${(DIM_LABEL[cmpBy] ?? '').toLowerCase()}. Change = the second against the first.`}
-        help="Each period has its own dates. Every other filter is the page's. Change = (second − first) ÷ first. Green = better. Hover a column name for what it counts."
+        help="Each period has its own dates. Class = the card's own class, if picked; it replaces the page's class filter. Every other filter is the page's. Change = (second − first) ÷ first. Green = better. Hover a column name for what it counts."
         titleAddon={<select className="input h-7 py-0 text-xs" value={cmpBy} onChange={(e) => setCmpBy(e.target.value)} title="Rows by">
           {['touch_point', 'campaign', 'medium', 'lead_source', 'class', 'owner'].map((x) => <option key={x} value={x}>{DIM_LABEL[x]}</option>)}
         </select>}
@@ -571,6 +583,12 @@ export default function Calls() {
           <PeriodPick label="First" tone="a" kind={cmpKind} value={cmpA} onChange={setCmpA} />
           <PeriodPick label="Second" tone="b" kind={cmpKind} value={cmpB} onChange={setCmpB} />
           <button type="button" className="btn h-7 px-2.5 text-xs" onClick={() => { setCmpA(cmpB); setCmpB(cmpA); }}>Swap</button>
+          <CmpCell label="Class">
+            <select className={CMP_INPUT} value={cmpClass} onChange={(e) => setCmpClass(e.target.value)} title="Class for both periods. Replaces the page's class filter here only.">
+              <option value="">{(lists0(f.lists).class_group ?? []).length ? 'As on the page' : 'All classes'}</option>
+              {cmpClasses.map((x) => <option key={x} value={x}>{x}</option>)}
+            </select>
+          </CmpCell>
         </div>
         <div className="mb-2 flex flex-wrap gap-1">
           {CMP_METRICS.map((m) => (
@@ -619,8 +637,16 @@ export default function Calls() {
 
       {/* ---- BDE activity check: two checks, one each way (user, 2026-11-30) */}
       <div className="pt-2">
-        <h2 className="text-base font-extrabold tracking-tight">BDE activity check</h2>
-        <p className="text-[12px] text-ink-3">Two checks, one each way. They count different things, so their numbers do not match.</p>
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <h2 className="text-base font-extrabold tracking-tight">BDE activity check</h2>
+          <label className="flex items-center gap-1.5 text-xs text-ink-2" title="BDM = who the BDE reports to in Callyzer. Narrows both checks to that team.">BDM
+            <select className="input h-7 py-0 text-xs" value={bdm} onChange={(e) => setBdm(e.target.value)}>
+              <option value="">All BDMs</option>
+              {bdmList.map((m) => <option key={m.code} value={m.code}>{m.name} ({m.bdes})</option>)}
+            </select>
+          </label>
+        </div>
+        <p className="text-[12px] text-ink-3">Two checks, one each way. They count different things, so their numbers do not match.{bdm ? ' BDM picked: actions by people not on Callyzer drop out.' : ''}</p>
       </div>
       {/* the two checks side by side (user, 2026-12-03: "difference between these two is still unclear") */}
       <div className="overflow-x-auto rounded-xl border border-line bg-surface">
@@ -691,9 +717,9 @@ export default function Calls() {
         <KpiTile tone="tone-amber" icon={<Icon.Users />} title="Connected calls, nothing logged" value={fmtInt(lg?.conn_not_logged ?? 0)} sub={`${pctR(lg?.conn ? (100 * lg.conn_not_logged) / lg.conn : null)} of the ${fmtInt(lg?.conn ?? 0)} connected calls. Once per lead, per day.`} def="The BDE spoke to the lead, but logged nothing on it after the call that day." />
       </div>
       <ChartCard title="Callyzer calls vs Salesforce logs" tone="tone-blue" isTable fitContent rows={logRows} columns={LOG_COLS} height={260} loading={qa.isLoading} error={qa.error} onRetry={qa.refetch}
-        subtitle="Per BDE: calls, and calls with nothing logged after them. Each lead once per day. Largest gaps first." help={ad?.rules.logging}
+        subtitle="Per BDE: connected calls with nothing logged after them. Each lead once per day. Largest gaps first." help={ad?.rules.logging}
         actions={<CardSearch value={logSearch} onChange={setLogSearch} count={logRows.length} placeholder="Find a BDE…" />}>
-        <DataTable rows={logSearch.trim() ? logRows : logRows.slice(0, 15)} columns={LOG_COLS} compact maxHeight="100%" initialSort={{ id: 'not_logged', desc: true }} />
+        <DataTable rows={logSearch.trim() ? logRows : logRows.slice(0, 15)} columns={LOG_COLS} compact maxHeight="100%" initialSort={{ id: 'conn_not_logged', desc: true }} />
       </ChartCard>
 
       {bdeAll && (

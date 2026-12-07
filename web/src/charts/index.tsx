@@ -169,14 +169,19 @@ export function VBars({ data, xKey, bars, format = fmtInt, onClick, stacked, min
 }
 
 // ---------------------------------------------------------------- daily lines: one label every 2nd day, no scrolling, click a point to pick that day
-export function DailyLines({ data, xKey, lines, format = fmtInt, onClick }: { data: Record<string, unknown>[]; xKey: string; lines: { key: string; label: string }[]; format?: (v: number) => string; onClick?: (x: string) => void }) {
+export function DailyLines({ data, xKey, lines, format = fmtInt, onClick, twoLineTicks }: { data: Record<string, unknown>[]; xKey: string; lines: { key: string; label: string }[]; format?: (v: number) => string; onClick?: (x: string) => void; twoLineTicks?: boolean }) {
   const { series, ramp, ink } = useTheme();
+  // twoLineTicks (user, 2026-12-07): a label "12-01 Tue" draws as the date with the weekday under it
+  const tick2 = ({ x, y, payload }: { x: number; y: number; payload: { value: string } }) => {
+    const [a, b] = String(payload.value).split(' ');
+    return <text x={x} y={y} textAnchor="middle" fontSize={11} fill={ink.muted}><tspan x={x} dy="0.9em">{a}</tspan>{b && <tspan x={x} dy="1.2em">{b}</tspan>}</text>;
+  };
   return (
     <ResponsiveContainer width="100%" height="100%">
       <LineChart data={data} margin={{ top: 8, right: 12, left: -14, bottom: 0 }} onClick={(e) => { const l = (e as { activeLabel?: unknown } | null)?.activeLabel; if (l != null) onClick?.(String(l)); }} style={{ cursor: onClick ? 'pointer' : undefined }}>
         <CartesianGrid vertical={false} stroke={ink.grid} />
         {/* at most ~20 date labels, evenly spaced and upright, so they never pile up (2026-11-26); every day is still a point */}
-        <XAxis dataKey={xKey} {...axis} interval={Math.max(0, Math.ceil(data.length / 20) - 1)} tick={{ fontSize: 11 }} height={24} />
+        <XAxis dataKey={xKey} {...axis} interval={Math.max(0, Math.ceil(data.length / 20) - 1)} tick={twoLineTicks ? tick2 : { fontSize: 11 }} height={twoLineTicks ? 36 : 24} />
         <YAxis {...axis} tickFormatter={fmtCompact} width={44} />
         <Tooltip content={<Tip rows={(d) => lines.map((l) => [l.label, format(d[l.key] as number)])} />} />
         {lines.length > 1 && <Legend iconType="plainline" wrapperStyle={{ fontSize: 11 }} />}

@@ -163,6 +163,7 @@ async function syncSalesforceObject(s: SfSession, spec: ObjectSpec): Promise<voi
     }
     if (buf.length) { await upsert(`salesforce.${spec.table}`, buf); n += buf.length; }
     await setState(key, maxStamp, n, null);
+    if (spec.object === 'Lead_Master__c' && !spec.key) leadsChanged = n;
     console.log(`[${key}] done: ${n} rows in ${((Date.now() - t0) / 1000).toFixed(1)}s (watermark ${maxStamp})`);
   } catch (e) {
     await setState(key, null, n, e instanceof Error ? e.message : String(e));
@@ -663,7 +664,31 @@ async function cleanup(): Promise<void> {
 }
 
 // ---------------------------------------------------------------- refresh
+// Big-change guard (2026-12-05). REFRESH CONCURRENTLY costs time per CHANGED row: on 5 Dec a Salesforce bulk job had rewritten
+// ~400k leads (Priority, it seems) and mv_lead_lite took 1,189 s instead of ~52 s, mv_user_lead 241 s instead of ~8 s.
+// When the nightly run brings in that many changed leads, the two views are first rebuilt plainly (time does not grow with the changes),
+// EACH IN ITS OWN SHORT TRANSACTION: a plain refresh locks out readers until commit, and refresh_all runs as one long transaction.
+// refresh_all then finds almost nothing changed and its concurrent pass runs at the usual speed. A failure is logged and skipped:
+// refresh_all still rebuilds the views the slow way. Daytime "Sync now" runs never take the plain route (readers would wait).
+let leadsChanged = 0;
+const BIG_LEAD_CHANGE = Number(process.env.BIG_LEAD_CHANGE) || 100_000;
+const PLAIN_ON_BIG_CHANGE = ['analytics.mv_lead_lite', 'analytics.mv_user_lead'];   // in dependency order: mv_user_lead reads mv_lead_lite
+async function plainRebuildIfBigChange(): Promise<void> {
+  if (!NIGHTLY || leadsChanged < BIG_LEAD_CHANGE) return;
+  console.log(`[refresh] ${leadsChanged} leads changed (>= ${BIG_LEAD_CHANGE}): plain rebuild of ${PLAIN_ON_BIG_CHANGE.join(', ')} first`);
+  for (const view of PLAIN_ON_BIG_CHANGE) {
+    const t1 = Date.now();
+    await sql.begin(async (tx) => {
+      await tx`SET LOCAL statement_timeout = 0`;
+      await tx`SET LOCAL lock_timeout = '1min'`;   // do not queue behind a long dashboard query for more than a minute
+      await tx.unsafe(`REFRESH MATERIALIZED VIEW ${view}`);
+    }).then(() => console.log(`[refresh] plain rebuild of ${view} in ${((Date.now() - t1) / 1000).toFixed(1)}s`))
+      .catch((e: unknown) => console.log(`[refresh] plain rebuild of ${view} failed, left to the concurrent refresh: ${e instanceof Error ? e.message : String(e)}`));
+  }
+}
+
 async function refreshViews(): Promise<void> {
+  await plainRebuildIfBigChange();
   console.log(`[refresh] analytics.refresh_all(${NIGHTLY ? 'full' : 'daytime: BDE checks for the last 7 days'})`);
   const t0 = Date.now();
   // Supabase applies a per-role statement timeout; the refresh can legitimately take minutes.

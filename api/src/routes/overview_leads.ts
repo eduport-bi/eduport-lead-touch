@@ -127,8 +127,8 @@ function metricHaving(sql: Sql, metric: Metric, p: Period, f?: Filters, q: Recor
     case 'stage_react': return sql`max(t.lead_stage) IN ('Not Willing Now', 'Disqualified', 'P2 Completed')
         AND (SELECT x.last_touch_at FROM analytics.mv_lead_last_touch x WHERE x.lead_id = t.lead_id) > analytics.stage_since(t.lead_id, max(t.lead_stage), max(t.lead_created_date)::timestamptz)`;
     case 'paid_other_stage': return sql`bool_or(${conv}) AND max(t.lead_stage) IS DISTINCT FROM 'Converted'`;
-    // Yet to connect (the Overview "yet_new" card): no contact on/after the lead's first touch in the selection: no call Task (call_days),
-    // no Lead Stage change (New excepted), no IC status change (a course in status New excepted; Converted leads: calls only);
+    // Yet to connect (the Overview "yet_new" card): no Callyzer Sales outgoing or connected call on/after the lead's first touch in the selection
+    // (2026-12-07: Callyzer only; calls logged in Salesforce, stage and course status changes do not count);
     // scope=new = still in New, scope=converted = Converted, scope=revised = any other stage
     case 'revised_new': {
       const scope = q.scope === 'new' ? sql`max(t.lead_stage) = 'New'` : q.scope === 'converted' ? sql`max(t.lead_stage) = 'Converted'`
@@ -136,9 +136,10 @@ function metricHaving(sql: Sql, metric: Metric, p: Period, f?: Filters, q: Recor
       const yetDays = Math.max(0, Math.min(365, Number.parseInt(q.yet_days ?? '5', 10) || 0));
       return sql`${scope}
         AND min(t.touch_date) <= (now() AT TIME ZONE 'Asia/Kolkata')::date - ${yetDays}::int
-        AND NOT EXISTS (SELECT 1 FROM salesforce.lead_calls lc, unnest(lc.call_days) AS d WHERE lc.lead_id = t.lead_id AND d >= min(t.touch_date))
-        AND (max(t.lead_stage) IN ('New', 'Converted') OR NOT COALESCE((SELECT d.lm_since FROM analytics.mv_lead_decision d WHERE d.lead_id = t.lead_id) >= (min(t.touch_date)::timestamp AT TIME ZONE 'Asia/Kolkata'), false))
-        AND (max(t.lead_stage) = 'Converted' OR NOT EXISTS (SELECT 1 FROM analytics.mv_ic_decision i WHERE i.lead_id = t.lead_id AND i.status <> 'New' AND i.ic_since >= (min(t.touch_date)::timestamp AT TIME ZONE 'Asia/Kolkata')))`;
+        -- (user, 2026-12-07) Callyzer only, as in yetRows
+        AND NOT EXISTS (SELECT 1 FROM analytics.mv_lead_lite czl JOIN analytics.mv_phone_call_hist cz ON cz.phone_key = czl.phone_key
+                        WHERE czl.lead_id = t.lead_id AND czl.phone_valid
+                          AND (GREATEST(cz.last_out, cz.last_conn) AT TIME ZONE 'Asia/Kolkata')::date >= min(t.touch_date))`;
     }
     // the two average-touches tiles cover the touched leads of Total converted (2026-11-27)
     case 'avg_alltime': case 'avg_window': return f ? sql`bool_or(${convAfterCond(sql, f, paymentPeriod(f)?.from ?? p.from)})` : sql`bool_or(t.converted AND t.is_pre_conversion AND t.converted_at >= ${p.from})`;

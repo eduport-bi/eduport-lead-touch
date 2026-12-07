@@ -409,7 +409,8 @@ overview.get('/overview', (c) =>
       // Yet to connect (2026-11-27): every lead of Total leads, by current LM stage; revised = nobody contacted it since whatever brought it
       // into the window (creation day, or its first touch in the window for an older lead on the touch-date basis), see yetToConnect
       want('revised_new') ? sql<{ stage: string; leads: number; revised: number }[]>`
-        SELECT COALESCE(y.stage, '(blank)') AS stage, count(*)::int AS leads, count(*) FILTER (WHERE y.yet)::int AS revised
+        SELECT COALESCE(y.stage, '(blank)') AS stage, count(*) FILTER (WHERE y.elig)::int AS leads, count(*) FILTER (WHERE y.yet)::int AS revised,
+               count(*) FILTER (WHERE y.elig AND y.call = 'connected')::int AS connected, count(*) FILTER (WHERE y.elig AND y.call = 'dialed')::int AS dialed
         FROM (${yetRows(sql, f, periods.current, yetDays)}) y
         GROUP BY 1 ORDER BY revised DESC, leads DESC` : none(),
       // Turnaround time of the converted leads in the selection: lead created -> first valid payment day, and latest touch on/before that day -> payment day
@@ -551,7 +552,7 @@ overview.get('/overview', (c) =>
         leads_basis: f.basis === 'created' ? 'Dates = lead created date.' : 'Dates = touch date.',
         converted_first: 'Leads whose first payment came on or after a touch, and inside the window. Never-touched leads count when they paid after the lead was created ("no touch" split).',
         sf_converted: 'Touched leads marked Converted in Salesforce (reference only).',
-        yet_new: `Yet to connect = leads in Total leads with no call, no stage change and no course status change since they were created${f.basis === 'created' ? '' : ', or since their last touch in the dates if that is later'}${yetDays ? `, ${yetDays} or more days ago` : ''}. New and Converted = the lead's current stage. Revised to New = any other stage: worked before, came back, not contacted since.`,
+        yet_new: `Yet to connect = leads in Total leads with no connected Sales call in Callyzer since they were created${f.basis === 'created' ? '' : ', or since their last touch in the dates if that is later'}${yetDays ? `, ${yetDays} or more days ago` : ''}. Total = Not called + Dialed, not connected. Not called = no outgoing call. Dialed, not connected = outgoing calls, none connected. Each bar is split by current stage: New, Revised (any other stage), Converted. Callyzer history starts 16 Oct 2026.`,
         stage_react: 'Lost = Not Willing Now, Disqualified or P2 Completed. Counts the lost leads that got a new touch after entering that stage. "Of N lost leads" = those three stages in the LM funnel.',
         stage_conv_unpaid: 'Leads in stage Converted with no valid payment.',
         paid_other_stage: 'Leads that paid but are not in stage Converted.',

@@ -419,10 +419,18 @@ async function runCalls(sql: Sql, f: Filters, periods: Periods, q: Record<string
                   count(*)::int AS calls, count(*) FILTER (WHERE pc.is_connected)::int AS connected
            FROM pc WHERE pc.call_type = 'OUTGOING' GROUP BY 1, 2) x)` : sql`NULL::json`} AS heat,
         ${want('daily') ? sql`(SELECT COALESCE(json_agg(x ORDER BY x.d), '[]') FROM (
-           SELECT gs.day::date::text AS d, COALESCE(cc.calls, 0)::int AS calls, COALESCE(cc.connected, 0)::int AS connected, COALESCE(cv.conversions, 0)::int AS conversions
+           SELECT gs.day::date::text AS d, COALESCE(cc.calls, 0)::int AS calls, COALESCE(cc.connected, 0)::int AS connected, COALESCE(cv.conversions, 0)::int AS conversions, COALESCE(ng.leads, 0)::int AS leads
            FROM generate_series(${p.from}::date, LEAST(${p.to}::date, ${today}::date), interval '1 day') AS gs(day)
            LEFT JOIN (SELECT (pc.started_at AT TIME ZONE 'Asia/Kolkata')::date AS d, count(*) AS calls, count(*) FILTER (WHERE pc.is_connected) AS connected FROM pc GROUP BY 1) cc ON cc.d = gs.day::date
-           LEFT JOIN (SELECT p.first_pay AS d, count(*) AS conversions FROM p WHERE p.converted GROUP BY 1) cv ON cv.d = gs.day::date) x)` : sql`NULL::json`} AS daily,
+           LEFT JOIN (SELECT p.first_pay AS d, count(*) AS conversions FROM p WHERE p.converted GROUP BY 1) cv ON cv.d = gs.day::date
+           -- leads generated, touch basis (user, 2026-12-04): leads created OR touched that day, each lead once a day, under the page's
+           -- lead filters, whatever the page's date basis
+           LEFT JOIN (SELECT x.d, count(*) AS leads FROM (
+                        SELECT m.lead_id, (m.created_at AT TIME ZONE 'Asia/Kolkata')::date AS d FROM analytics.mv_lead_lite m
+                         WHERE m.created_at >= ${fromTs} AND m.created_at < ${toTs}
+                        UNION SELECT t.lead_id, t.touch_date FROM analytics.mv_touch_flat t WHERE t.touch_date BETWEEN ${p.from} AND ${p.to}) x
+                      JOIN analytics.mv_lead_lite l ON l.lead_id = x.lead_id
+                      WHERE ${newLeadWhere(sql, f, null)} GROUP BY 1) ng ON ng.d = gs.day::date) x)` : sql`NULL::json`} AS daily,
         ${want('results') ? sql`(SELECT COALESCE(json_agg(x), '[]') FROM (
            SELECT ${resultKey} AS key,
                   count(*)::int AS value FROM pc GROUP BY 1) x)` : sql`NULL::json`} AS results,
@@ -508,6 +516,17 @@ calls.get('/calls/leads.csv', (c) => {
     fetchPage: async (sql, limit, offset) => (await sql.begin(async (tx) => { await tx`SET LOCAL statement_timeout = '300s'`; return runCalls(tx as unknown as Sql, f, periods, q, { limit, offset }); })) as Record<string, unknown>[] });
 });
 
+/** GET /api/calls/bdms - the BDM picker of the activity check (user, 2026-12-07): every Callyzer "reports to" with Sales staff under
+ *  them. Its own small request, so the list is there before the slow activity check answers. */
+calls.get('/calls/bdms', (c) =>
+  handle(c, async ({ sql }) => ({
+    bdms: await sql<{ code: string; name: string; bdes: number }[]>`
+      SELECT upper(btrim(m.employee_code)) AS code, max(m.name) AS name, count(DISTINCT e.employee_code)::int AS bdes
+      FROM callyzer.employees e JOIN callyzer.employees m ON upper(btrim(m.employee_code)) = upper(btrim(e.reports_to_code))
+      WHERE e.department = 'Sales' GROUP BY 1 ORDER BY 2`,
+  })),
+);
+
 /**
  * GET /api/calls/activity - BDE activity check (2026-11-30, rules agreed with the user): every Salesforce action in the dates that should
  * come with a call (salesforce.bde_events, sql/061), checked against Callyzer: a call to the lead's number BY THE BDE WHO ACTED (Salesforce
@@ -530,12 +549,16 @@ calls.get('/calls/activity', (c) =>
       touch_point: sql`r.touch_point`, lead_source: sql`COALESCE(r.lead_source, '(blank)')`, class: sql`COALESCE(r.class_group, '(no class)')`, lead_stage: sql`COALESCE(r.lead_stage, '(blank)')`,
     };
     const actBy = Object.prototype.hasOwnProperty.call(ACT_BY, q.act_by ?? '') ? q.act_by! : 'action';
+    // BDM filter (user, 2026-12-07): BDM = the Callyzer "reports to" of the BDE; only that BDM's team counts, in both checks.
+    // Actions by people not on Callyzer cannot be placed in a team, so they drop out while a BDM is picked.
+    const bdm = (q.bdm ?? '').trim().toUpperCase().slice(0, 40);
+    const inTeam = (col: Frag) => (bdm ? sql`upper(btrim(${col})) IN (SELECT upper(btrim(employee_code)) FROM callyzer.employees WHERE department = 'Sales' AND upper(btrim(reports_to_code)) = ${bdm})` : sql`true`);
     // the checks are worked out in the nightly refresh (analytics.mv_bde_checks / mv_bde_call_days, sql/062); this only adds them up
     const [row] = await sql<Record<string, unknown>[]>`
       WITH s AS MATERIALIZED (SELECT upper(btrim(employee_code)) AS code, max(name) AS name FROM callyzer.employees WHERE department = 'Sales' GROUP BY 1),
       ev AS MATERIALIZED (
         SELECT b.*, l.lead_source, l.class_group, l.lead_stage FROM analytics.mv_bde_checks b JOIN analytics.mv_lead_lite l ON l.lead_id = b.lead_id
-        WHERE b.at >= ${fromTs} AND b.at < ${toTs} AND ${newLeadWhere(sql, f, null)}),
+        WHERE b.at >= ${fromTs} AND b.at < ${toTs} AND ${inTeam(sql`b.code`)} AND ${newLeadWhere(sql, f, null)}),
       r AS (SELECT ev.*, CASE WHEN ev.need = 'dial' THEN ev.dialed ELSE ev.connected END AS ok, s.name AS bde
             FROM ev LEFT JOIN s ON s.code = ev.code WHERE ev.linked AND ev.phone_key IS NOT NULL),
       cmpd AS MATERIALIZED (
@@ -546,7 +569,7 @@ calls.get('/calls/activity', (c) =>
                bool_or(d.connected) AS connected, bool_or(d.logged_before) AS logged_before,
                (bool_or(d.logged) AND NOT bool_and(d.logged)) AS later_not_logged   -- logged after an earlier call, nothing after a later one
         FROM analytics.mv_bde_call_log d
-        WHERE d.day BETWEEN ${p.from} AND ${p.to}
+        WHERE d.day BETWEEN ${p.from} AND ${p.to} AND ${inTeam(sql`d.code`)}
           AND EXISTS (SELECT 1 FROM analytics.mv_lead_lite l WHERE l.phone_key = d.phone_key AND l.phone_valid AND ${newLeadWhere(sql, f, null)})
         GROUP BY d.code, d.phone_key, d.day)
       SELECT
@@ -590,6 +613,7 @@ calls.get('/calls/activity', (c) =>
       ...x, missing: x.actions - x.ok, ok_pct: pct(x.ok, x.actions), dial_missed_pct: pct(x.dial_missed ?? 0, x.dial_needed ?? 0), connect_missed_pct: pct(x.connect_missed ?? 0, x.connect_needed ?? 0) }));
     return {
       period: p,
+      bdm: bdm || null,
       kpis: { ...k, missing: k.actions - k.ok, ok_pct: pct(k.ok, k.actions), dial_ok_pct: pct(k.dial_ok, k.dial_needed), connect_ok_pct: pct(k.connect_ok, k.connect_needed) },
       by_kind: withPct(row!.by_kind as { kind: string; need: string; actions: number; ok: number }[]),
       act_by: actBy,

@@ -4,7 +4,7 @@ import { useFilters, type ListDim } from '../lib/filters';
 import { fmt1, fmt2, fmtInt, fmtINR, fmtPct } from '../lib/format';
 import { ChartCard } from '../components/ChartCard';
 import { DataTable, type Col } from '../components/DataTable';
-import { DailyLines, Donut, HBars } from '../charts';
+import { DailyLines, Donut, HBars, HStackBars } from '../charts';
 import { CardSearch, Icon, Note, PageHeader, Segmented, Skeleton, useDebounce } from '../components/ui';
 import { KpiTile, type KpiSplit } from '../components/KpiTile';
 import { DrillDrawer, FEE_COLS, NEW_LEAD_COLS, NEW_LEAD_SORTS, type Drill, type DrillMetric } from '../components/DrillDrawer';
@@ -24,7 +24,7 @@ interface OverviewResponse {
     stale_nc: number; stale_nc_untouched: number; nc_total: number;
     stage_react: number; stage_react_total: number; stage_react_by: { stage: string; total: number; reactivated: number }[];
     new_leads: number; new_leads_touched: number;
-    yet_new: number; yet_new_already: number; yet_new_revised: number; yet_new_converted: number; yet_new_by: { stage: string; leads: number; revised: number }[];
+    yet_new: number; yet_new_already: number; yet_new_revised: number; yet_new_converted: number; yet_new_by: { stage: string; leads: number; revised: number; connected?: number; dialed?: number }[];
     proposed_fee: number; fee_received: number; fee_payers: number; fee_payments: number; fee_enrollments: number; fee_enrollments_unknown: number; fee_window: { from: string; to: string };
   };
   stages: { key: string; leads: number; converted: number }[];
@@ -132,23 +132,33 @@ export default function Overview() {
     subtitle: `leads of the selection whose app account paid ${k?.fee_window.from ?? f.from} → ${k?.fee_window.to ?? f.to} · fee received and proposed fee per lead` });
   // the never-touched part of Total converted / Converted before the window: created in the window, no touch on record, first valid payment
   // on/after the creation day (after) or before the window start (before); listed from the lead table like New leads
-  // Yet to connect (2026-11-27): leads of Total leads nobody has contacted since they came into the window; stage = one bar of the card
-  // the card's three groups (user, 2026-11-27): New, Converted, Revised to New = every other stage
-  const yetGroups = (by: { stage: string; leads: number; revised: number }[]) => {
-    const g = (keep: (st: string) => boolean) => by.filter((r) => keep(r.stage)).reduce((a, r) => ({ yet: a.yet + r.revised, leads: a.leads + r.leads }), { yet: 0, leads: 0 });
-    return [
-      { key: 'New', stage: 'New', ...g((st) => st === 'New') },
-      { key: 'Converted', stage: 'Converted', ...g((st) => st === 'Converted') },
-      { key: 'Revised to New', stage: '(revised)', ...g((st) => st !== 'New' && st !== 'Converted') },
-    ];
+  // Yet to connect (2026-11-27; Callyzer calls only since 2026-12-07): every lead of Total leads by call state since it came into the window.
+  // The card's bars are the call states (user, 2026-12-07); each bar is split by current stage: New, Revised (any other stage), Converted.
+  type YetBy = { stage: string; leads: number; revised: number; connected?: number; dialed?: number };
+  const YET_STAGES = [
+    { key: 'new', label: 'New', stage: 'New', keep: (st: string) => st === 'New' },
+    { key: 'revised', label: 'Revised', stage: '(revised)', keep: (st: string) => st !== 'New' && st !== 'Converted' },
+    { key: 'converted', label: 'Converted', stage: 'Converted', keep: (st: string) => st === 'Converted' },
+  ];
+  const YET_CALLS = [
+    { key: 'none', label: 'Not called', pick: (r: YetBy) => r.revised },
+    { key: 'dialed', label: 'Dialed, not connected', pick: (r: YetBy) => r.dialed ?? 0 },
+  ];
+  // headline = never connected = not called + dialed, not connected; Connected left out (user, 2026-12-07)
+  const yetNever = (by: YetBy[], keep: (st: string) => boolean = () => true) => YET_CALLS.reduce((a, c) => a + yetSum(by, c, keep), 0);
+  const yetSum = (by: YetBy[], call: (typeof YET_CALLS)[number], keep: (st: string) => boolean) => by.filter((r) => keep(r.stage)).reduce((a, r) => a + call.pick(r), 0);
+  const yetRowsFor = (by: YetBy[]) => YET_CALLS.map((c) => ({ key: c.label, ...Object.fromEntries(YET_STAGES.map((st) => [st.key, yetSum(by, c, st.keep)])) }));
+  const openYet = (stage?: string, call: 'never' | 'none' | 'dialed' = 'never') => {
+    const callLabel = call === 'never' ? 'Never connected' : YET_CALLS.find((c) => c.key === call)!.label;
+    const stLabel = YET_STAGES.find((st) => st.stage === stage)?.label;
+    setDrill({
+      metric: 'new_leads', title: `Yet to Connect · ${callLabel}${stLabel ? ` · ${stLabel}` : ''}`,
+      subtitle: `${stage ? (stage === '(revised)' ? 'every stage other than New and Converted · ' : `stage ${stage} · `) : ''}${call === 'never' ? 'no connected Callyzer call' : call === 'none' ? 'no Callyzer call' : 'outgoing Callyzer calls, none connected'} since the lead came into the window${yetQ ? ` (${yetQ}+ days ago)` : ''}`,
+      extra: f.basis === 'created' ? undefined : { scope: 'union' },
+      path: '/overview/new_leads', csvPath: '/overview/new_leads.csv', summaryPath: '/overview/new_leads/summary', columns: NEW_LEAD_COLS, sortOptions: NEW_LEAD_SORTS, defaultSort: 'created_date',
+      dim: 'yet_connect', value: `${yetQ}|${stage ?? ''}|${call}`, summary: !stage,
+    });
   };
-  const openYet = (stage?: string) => setDrill({
-    metric: 'new_leads', title: stage ? `Yet to Connect · ${stage === '(revised)' ? 'Revised to New' : stage}` : 'Yet to Connect',
-    subtitle: `${stage ? (stage === '(revised)' ? 'every stage other than New and Converted · ' : `stage ${stage} · `) : ''}no call, stage or course status change since the lead came into the window${yetQ ? ` (${yetQ}+ days ago)` : ''}`,
-    extra: f.basis === 'created' ? undefined : { scope: 'union' },
-    path: '/overview/new_leads', csvPath: '/overview/new_leads.csv', summaryPath: '/overview/new_leads/summary', columns: NEW_LEAD_COLS, sortOptions: NEW_LEAD_SORTS, defaultSort: 'created_date',
-    dim: 'yet_connect', value: stage ? `${yetQ}|${stage}` : String(yetQ), summary: !stage,
-  });
   const openUntouched = (kind: 'after' | 'before') => setDrill({
     metric: 'new_leads', title: kind === 'after' ? 'Total converted · no touch' : 'Converted before the window · no touch',
     subtitle: kind === 'after'
@@ -208,7 +218,7 @@ export default function Overview() {
       </div>
 
       <div className="grid gap-4 xl:grid-cols-2">
-        <ChartCard title="Yet to connect" tone="tone-violet" subtitle={`Total leads with no contact since ${f.basis === 'created' ? 'they were created' : 'they were created or last touched in the dates, whichever is later'}${yetDays ? `, ${yetDays} or more days ago` : ''}`}
+        <ChartCard title="Yet to connect" tone="tone-violet" subtitle={`Total leads by Callyzer calls since ${f.basis === 'created' ? 'they were created' : 'they were created or last touched in the dates, whichever is later'}${yetDays ? `, ${yetDays} or more days ago` : ''}. Yet to connect = no connected call.`}
           loading={q.isLoading} error={q.error} rows={k?.yet_new_by ?? []} height={240} help={def.yet_new}
           actions={<div className="flex items-center gap-1 text-[11px] text-ink-2">
             <span>Days</span>
@@ -218,15 +228,17 @@ export default function Overview() {
           {k && (
             <div className="flex h-full flex-col">
               <div className="flex flex-wrap items-baseline gap-x-4 gap-y-1">
-                <button className="text-3xl font-extrabold tracking-tight hover:text-accent" title="click for the leads" onClick={() => openYet()}>{fmtInt(k.yet_new)}</button>
-                {yetGroups(k.yet_new_by).map((g) => (
-                  <button key={g.key} className="rounded px-1 text-xs text-ink-3 hover:bg-tone hover:text-ink" title={`${fmtInt(g.leads)} leads in ${g.key === 'Revised to New' ? 'other stages' : `stage ${g.key}`} · click for the leads`} onClick={() => openYet(g.stage)}>
-                    {g.key} <b className="text-ink">{fmtInt(g.yet)}</b></button>
+                <button className="text-3xl font-extrabold tracking-tight hover:text-accent" title="never connected · click for the leads" onClick={() => openYet()}>{fmtInt(yetNever(k.yet_new_by))}</button>
+                <span className="text-xs text-ink-3">never connected, of {fmtInt(k.yet_new_by.reduce((a, r) => a + r.leads, 0))} leads</span>
+                {YET_CALLS.map((c) => (
+                  <button key={c.key} className="rounded px-1 text-xs text-ink-3 hover:bg-tone hover:text-ink" title={`${c.label} · click for the leads`} onClick={() => openYet(undefined, c.key as 'none' | 'dialed')}>
+                    {c.label} <b className="text-ink">{fmtInt(yetSum(k.yet_new_by, c, () => true))}</b></button>
                 ))}
               </div>
               <div className="mt-2 min-h-0 flex-1">
-                <HBars colorful data={yetGroups(k.yet_new_by).map((g) => ({ key: g.key, value: g.yet, secondary: g.leads }))} valueLabel="Yet to connect" secondaryLabel="Leads in the stage" secondaryFormat={fmtInt}
-                  onClick={(key) => openYet(yetGroups(k.yet_new_by).find((g) => g.key === key)?.stage)} />
+                {/* one bar per call state, split by current stage (user, 2026-12-07); click a bar for its leads */}
+                <HStackBars data={yetRowsFor(k.yet_new_by)} bars={YET_STAGES.map((st) => ({ key: st.key, label: st.label }))}
+                  onClick={(key) => { const c = YET_CALLS.find((x) => x.label === key); if (c) openYet(undefined, c.key as 'none' | 'dialed'); }} />
               </div>
             </div>
           )}

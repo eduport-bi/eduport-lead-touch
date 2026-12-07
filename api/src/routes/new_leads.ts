@@ -94,29 +94,33 @@ export function newLeadWhere(sql: Sql, f: Filters, p: Period | null, opts: { val
   return andAll(sql, c);
 }
 
-/** Yet to connect (Overview, 2026-11-27): the leads of Total leads (newLeadWhere: created in the window; touch-date basis: created in it OR
- *  touched in it) with their current LM stage and yet = nobody contacted the lead since whatever brought it into the window: its creation
- *  day, or on the touch-date basis its LAST touch in the window when that is later than its creation (user, 2026-11-27). Contact = a call Task, a Lead Stage
- *  change (New / Converted excepted: Converted is set by the payment) or an Interested Course status change (Converted leads excepted).
- *  Only leads whose start day is at least `days` old count. Set-based: the first touches of the window are read once (one grouped scan of
- *  the touch-date index), not per lead. Rows: lead_id, stage, yet. */
+/** Yet to connect (Overview, 2026-11-27; rule changed by the user 2026-12-05): the leads of Total leads (newLeadWhere: created in the window;
+ *  touch-date basis: created in it OR touched in it) with their current LM stage and their CALL STATE since whatever brought them into the
+ *  window (the anchor): their creation day, or on the touch-date basis their LAST touch in the window when that is later than creation.
+ *    connected = a connected Sales call on/after the anchor (Callyzer; any direction)
+ *    dialed    = otherwise an outgoing Sales call on/after the anchor (Callyzer)
+ *    none      = no Callyzer call at all since the anchor = "yet to connect"
+ *  Callyzer only (user, 2026-12-07): calls logged in Salesforce, stage and course status changes do not count. Callyzer history starts
+ *  16 Oct 2026, so a lead that came in before that has no calls to count. mv_phone_call_hist keeps each number's LATEST
+ *  outgoing / connected call, so one lookup answers "on/after the anchor". elig = the anchor is at least `days` old (the card's Days pick).
+ *  Rows: lead_id, stage, elig, call ('connected' | 'dialed' | 'none'), yet (= elig AND call = 'none'). */
 export function yetRows(sql: Sql, f: Filters, p: Period, days: number): Frag {
   const touch = f.basis !== 'created';
   const anchor = touch
     ? sql`GREATEST(CASE WHEN l.created_date BETWEEN ${p.from} AND ${p.to} THEN l.created_date END, ft.last_touch)`
     : sql`l.created_date`;
   return sql`
-    SELECT x.lead_id, x.stage,
-           (x.anchor <= (now() AT TIME ZONE 'Asia/Kolkata')::date - ${days}::int
-            AND NOT COALESCE(lcd.last_call_day >= x.anchor, false)   -- (2026-12-02) a call on/after the anchor = the last call day is on/after it (sql/072)
-            AND (x.stage IN ('New', 'Converted') OR NOT COALESCE(dd.lm_since >= (x.anchor::timestamp AT TIME ZONE 'Asia/Kolkata'), false))
-            AND (x.stage = 'Converted' OR NOT EXISTS (SELECT 1 FROM analytics.mv_ic_decision i WHERE i.lead_id = x.lead_id AND i.status <> 'New' AND i.ic_since >= (x.anchor::timestamp AT TIME ZONE 'Asia/Kolkata')))) AS yet
-    FROM (SELECT l.lead_id, l.lead_stage AS stage, ${anchor} AS anchor
-          FROM analytics.mv_lead_lite l
-          ${touch ? sql`LEFT JOIN (SELECT t.lead_id, max(t.touch_date) AS last_touch FROM analytics.mv_touch_flat t WHERE t.touch_date BETWEEN ${p.from} AND ${p.to} GROUP BY 1) ft ON ft.lead_id = l.lead_id` : sql``}
-          WHERE ${newLeadWhere(sql, f, p, touch ? { scope: 'union' } : {})}) x
-    LEFT JOIN analytics.mv_lead_last_call_day lcd ON lcd.lead_id = x.lead_id
-    LEFT JOIN analytics.mv_lead_decision dd ON dd.lead_id = x.lead_id`;
+    SELECT z.lead_id, z.stage, z.elig, z.call, (z.elig AND z.call = 'none') AS yet
+    FROM (
+      SELECT x.lead_id, x.stage, (x.anchor <= (now() AT TIME ZONE 'Asia/Kolkata')::date - ${days}::int) AS elig,
+             CASE WHEN COALESCE((cz.last_conn AT TIME ZONE 'Asia/Kolkata')::date >= x.anchor, false) THEN 'connected'
+                  WHEN COALESCE((cz.last_out AT TIME ZONE 'Asia/Kolkata')::date >= x.anchor, false) THEN 'dialed'
+                  ELSE 'none' END AS call
+      FROM (SELECT l.lead_id, l.lead_stage AS stage, ${anchor} AS anchor, CASE WHEN l.phone_valid THEN l.phone_key END AS phone_key
+            FROM analytics.mv_lead_lite l
+            ${touch ? sql`LEFT JOIN (SELECT t.lead_id, max(t.touch_date) AS last_touch FROM analytics.mv_touch_flat t WHERE t.touch_date BETWEEN ${p.from} AND ${p.to} GROUP BY 1) ft ON ft.lead_id = l.lead_id` : sql``}
+            WHERE ${newLeadWhere(sql, f, p, touch ? { scope: 'union' } : {})}) x
+      LEFT JOIN analytics.mv_phone_call_hist cz ON cz.phone_key = x.phone_key) z`;
 }
 
 /** a value picked on the summary (dim=...&value=...) at lead grain */
@@ -141,14 +145,17 @@ function dimCond(sql: Sql, q: Record<string, string>, f?: Filters, p?: Period | 
     return pp ? sql`(${noTouch} AND ${fp} >= l.created_date AND ${fp} BETWEEN ${pp.from} AND ${pp.to})` : sql`(${noTouch} AND ${fp} >= l.created_date AND ${fp} >= ${winFrom})`;
   }
   if (dim === 'yet_connect') {
-    // value = "<days>" or "<days>|<LM stage>" (the Overview Yet to connect card and its bars)
+    // value = "<days>[|<LM stage>[|<call state>]]" (the Overview Yet to connect card and its bars); stage '' = every stage;
+    // call state = none (default: not called = yet to connect) | dialed | connected (2026-12-07: the card's bars are the call states)
     if (!f || !p) return sql`false`;
-    const [d, stage] = value.split('|');
+    const [d, stage, callState] = value.split('|');
     const days = Math.max(0, Math.min(365, Number.parseInt(d ?? '', 10) || 0));
-    // '(revised)' = every stage other than New and Converted (the card's "Revised to New" bar)
-    const st2 = stage === undefined ? sql`true` : stage === '(revised)' ? sql`y.stage IS DISTINCT FROM 'New' AND y.stage IS DISTINCT FROM 'Converted'`
+    // 'never' = never connected: not called + dialed, not connected (the card's headline, 2026-12-07)
+    const calls = callState === 'never' ? ['none', 'dialed'] : callState === 'dialed' || callState === 'connected' ? [callState] : ['none'];
+    // '(revised)' = every stage other than New and Converted
+    const st2 = stage === undefined || stage === '' ? sql`true` : stage === '(revised)' ? sql`y.stage IS DISTINCT FROM 'New' AND y.stage IS DISTINCT FROM 'Converted'`
       : stage === '(blank)' ? sql`y.stage IS NULL` : sql`y.stage = ${stage}`;
-    return sql`l.lead_id IN (SELECT y.lead_id FROM (${yetRows(sql, f, p, days)}) y WHERE y.yet AND ${st2})`;
+    return sql`l.lead_id IN (SELECT y.lead_id FROM (${yetRows(sql, f, p, days)}) y WHERE y.elig AND y.call IN ${sql(calls)} AND ${st2})`;
   }
   if (dim === 'touched') {
     const ex = sql`EXISTS (SELECT 1 FROM analytics.mv_touch_flat t WHERE t.lead_id = l.lead_id)`;
