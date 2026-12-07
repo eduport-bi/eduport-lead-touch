@@ -9,6 +9,9 @@ import { CardSearch, Icon, Note, PageHeader, Segmented, Skeleton, useDebounce } 
 import { KpiTile, type KpiSplit } from '../components/KpiTile';
 import { DrillDrawer, FEE_COLS, NEW_LEAD_COLS, NEW_LEAD_SORTS, type Drill, type DrillMetric } from '../components/DrillDrawer';
 
+// Callyzer history starts here: earlier calls are not in it (user, 2026-12-07)
+const CALLYZER_START = '2026-10-16';
+
 interface DimRow { key: string; touches: number; leads: number; converted: number; converted_first: number; conv_rate?: number | null }
 interface OverviewResponse {
   period: { from: string; to: string }; payment_period: { from: string; to: string } | null; basis: 'created' | 'touch';
@@ -185,7 +188,7 @@ export default function Overview() {
       <PageHeader title="Overview" subtitle={`${f.basis === 'created' ? 'lead created' : 'touch date'} ${f.from} → ${f.to}${f.pay ? ` · payment date ${f.pfrom} → ${f.pto}` : ''} · touch-level view of every lead touched in the range`} />
       {q.error && <Note>⚠ {q.error.message}</Note>}
 
-      {/* 12 equal tiles -> two rows of 6 on wide screens */}
+      {/* 11 tiles -> two rows of 6 on wide screens; Fee received takes two columns */}
       <div className="grid grid-cols-2 gap-4 sm:grid-cols-4 xl:grid-cols-6">
         {q.isLoading && Array.from({ length: 12 }).map((_, i) => <Skeleton key={i} className="h-[92px]" />)}
         {k && <>
@@ -204,21 +207,21 @@ export default function Overview() {
             sub={k.class_on === 'bought' ? `${fmtPct(k.conv_rate_before)} of leads · paid for the class before their last touch` : `${fmtPct(k.conv_rate_before)} of leads · paid before their last touch`}
             def={`${def.converted_before} ${k.class_on === 'bought' ? def.class_on ?? '' : ''} ${def.conv_ay}`} onClick={() => open('converted_before', 'Converted before last touch', undefined, undefined, 'leads whose first valid payment came before their last touch in the selection')}
             split={aySplit(k.conv_ay.before, 'converted_before', 'Converted before last touch')} />
-          <Kpi tone="tone-violet" icon={<Icon.Avg />} title="Avg touches before conversion" value={fmt2(k.avg_touches_alltime)} sub={`${fmtInt(k.avg_touches_alltime_touches)} touches before paying ÷ ${fmtInt(k.avg_touches_alltime_n)} converted leads · any date`} def={`${def.avg_touches_alltime} ${def.avg_per_lead}`} onClick={() => open('avg_alltime', 'Avg touches before conversion', undefined, undefined, 'leads in Total converted, with their touches on or before the payment (any date)')} />
-          <Kpi tone="tone-green" icon={<Icon.Calendar />} title="Avg touches before conversion (date-wise)" value={fmt2(k.avg_touches_window)} sub={`${fmtInt(k.avg_touches_window_touches)} touches before paying, in the dates ÷ ${fmtInt(k.avg_touches_window_n)} converted leads`} def={`${def.avg_touches_window} ${def.avg_per_lead}`} onClick={() => open('avg_window', 'Avg touches before conversion (date-wise)', undefined, undefined, 'leads in Total converted, with their touches on or before the payment dated in the range')} />
+          <Kpi tone="tone-violet" icon={<Icon.Avg />} title="Avg touches before conversion" value={fmt2(k.avg_touches_alltime)} sub={`${fmtInt(k.avg_touches_alltime_touches)} touches before paying ÷ ${fmtInt(k.avg_touches_alltime_n)} converted leads · any date. Touches in the dates only: ${fmt2(k.avg_touches_window)}`} def={`${def.avg_touches_alltime} Touches in the dates only = ${(def.avg_touches_window ?? "").replace(/^Leads in Total converted: /, "")} ${def.avg_per_lead}`} onClick={() => open('avg_alltime', 'Avg touches before conversion', undefined, undefined, 'leads in Total converted, with their touches on or before the payment (any date)')} />
+          {/* the date-wise average is a note on the card above (user, 2026-12-07: one card, not two) */}
           <Kpi tone="tone-slate" icon={<Icon.Spark />} title="Stage Converted · not paid" value={fmtInt(k.stage_conv_unpaid)} sub={`of ${fmtInt(k.stage_conv_total)} leads in stage Converted`} def={def.stage_conv_unpaid} onClick={() => open('stage_conv_unpaid', 'Stage Converted · not paid')} />
           <Kpi tone="tone-teal" icon={<Icon.Check />} title="Paid · stage not Converted" value={fmtInt(k.paid_other_stage)} sub="counted in Total converted, but the Salesforce stage was never moved to Converted" def={def.paid_other_stage} onClick={() => open('paid_other_stage', 'Paid · stage not Converted')} />
           <Kpi tone="tone-violet" icon={<Icon.Touch />} title="Lost leads with new activity" value={fmtInt(k.stage_react)} sub={`of ${fmtInt(k.stage_react_total)} lost leads · touched again`} def={def.stage_react}
             onClick={() => open('stage_react', 'Lost leads with new activity')} />
           <Kpi tone="tone-red" icon={<Icon.Spark />} title="Proposed fee" value={fmtINR(k.proposed_fee)} def={def.proposed_fee} onClick={() => openFee('Proposed fee')}
             sub={`fee − discount of ${fmtInt(k.fee_enrollments)} enrollments paid ${k.fee_window.from} → ${k.fee_window.to}${k.fee_enrollments_unknown ? ` · ${fmtInt(k.fee_enrollments_unknown)} without a fee on record` : ''}`} />
-          <Kpi tone="tone-amber" icon={<Icon.Check />} title="Fee received" value={fmtINR(k.fee_received)} def={def.fee_received} onClick={() => openFee('Fee received')}
+          <Kpi tone="tone-amber" icon={<Icon.Check />} className="xl:col-span-2" title="Fee received" value={fmtINR(k.fee_received)} def={def.fee_received} onClick={() => openFee('Fee received')}
             sub={`${fmtInt(k.fee_payments)} payments by ${fmtInt(k.fee_payers)} users · ${k.fee_window.from} → ${k.fee_window.to}${k.proposed_fee ? ` · ${fmtPct((k.fee_received / k.proposed_fee) * 100)} of the proposed fee` : ''}`} />
         </>}
       </div>
 
       <div className="grid gap-4 xl:grid-cols-2">
-        <ChartCard title="Yet to connect" tone="tone-violet" subtitle={`Total leads by Callyzer calls since ${f.basis === 'created' ? 'they were created' : 'they were created or last touched in the dates, whichever is later'}${yetDays ? `, ${yetDays} or more days ago` : ''}. Yet to connect = no connected call.`}
+        <ChartCard title="Yet to connect" tone="tone-violet" subtitle={`Total leads by Callyzer calls since ${f.basis === 'created' ? 'they were created' : 'they were created or last touched in the dates, whichever is later'}${yetDays ? `, ${yetDays} or more days ago` : ''}. Yet to connect = no connected call.${f.from < CALLYZER_START ? ` Callyzer calls start on 16 Oct 2026, so leads created before then show as not called.` : ""}`}
           loading={q.isLoading} error={q.error} rows={k?.yet_new_by ?? []} height={240} help={def.yet_new}
           actions={<div className="flex items-center gap-1 text-[11px] text-ink-2">
             <span>Days</span>

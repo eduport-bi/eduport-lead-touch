@@ -426,7 +426,7 @@ export default function Calls() {
           <KpiTile tone="tone-green" icon={<Icon.Calendar />} def="Talk time = connected minutes since the lead came in. Converted leads: up to the payment day." onClick={() => openLeads('Leads with talk time', 'talk')} title="Talk time" value={`${fmtInt(Math.round(k?.talk_h ?? 0))} h`} sub={`${num1(k?.avg_talk_min)} min per connected call`} />
           <KpiTile tone="tone-amber" icon={<Icon.Users />} def="Enough effort = the rule set in the filter pane (Enough effort)." onClick={() => openLeads('Leads with enough effort', 'effort')} title="Enough effort" value={fmtInt(k?.effort ?? 0)} sub={`${pctR(k?.effort_pct)} of leads · ${(d?.definitions.effort ?? '').replace(/^Enough effort = /, '').replace(/.$/, '')}`} />
           <KpiTile tone="tone-pink" icon={<Icon.Avg />} def="Connected Sales calls on the payment day and the 10 days before it ÷ converted leads. Calls outside the page's dates count too." onClick={() => openLeads('Converted leads', 'converted')} title="Avg connected calls, 10 days before paying" value={num1(k?.calls_before_avg)} sub={`${fmtInt(k?.calls_before ?? 0)} connected calls in those days ÷ ${fmtInt(k?.converted ?? 0)} converted`} />
-          <KpiTile tone="tone-slate" icon={<Icon.Calendar />} def="Median wait from coming in to the first Sales call." onClick={() => openLeads('Leads called', 'called')} title="First call after coming in" value={k?.first_call_h == null ? '–' : `${k.first_call_h} h`} sub="median · leads called at least once" />
+          {/* First call after coming in removed (user, 2026-12-07): slow, and it sat alone on a third row */}
           {missedTile}
           {neverTile('tone-red')}
         </div>
@@ -438,7 +438,7 @@ export default function Calls() {
             const funnel = [{ key: 'Total leads', value: k?.leads ?? 0 }, { key: 'Called', value: k?.called ?? 0 }, { key: 'Connected', value: k?.connected ?? 0 }, { key: 'Converted', value: k?.converted ?? 0 }]
               .map((s) => ({ ...s, secondary: share(s.value) ?? undefined }));
             return (
-              <ChartCard title="Call funnel" tone="tone-brand" subtitle="How many leads were called, reached and converted." {...common} rows={funnel} height={4 * 34 + 16} fitContent
+              <ChartCard title="Call funnel" tone="tone-brand" subtitle="How many leads were called, reached and converted." {...common} rows={funnel} height={4 * 34 + 16}
                 help="Called = a Sales call since the lead came in. Connected = a call got through. Converted = first payment after coming in.">
                 <HBars colorful data={funnel} valueLabel="Leads" secondaryLabel="Share of leads" onClick={(x) => { const m = ({ Called: 'called', Connected: 'connected', Converted: 'converted' } as Record<string, string>)[x]; if (m) pickBar(`Funnel: ${x}`, 'metric', m); }} />
               </ChartCard>
@@ -588,6 +588,7 @@ export default function Calls() {
               <option value="">{(lists0(f.lists).class_group ?? []).length ? 'As on the page' : 'All classes'}</option>
               {cmpClasses.map((x) => <option key={x} value={x}>{x}</option>)}
             </select>
+            {cmpClass && <button type="button" className="rounded px-1 text-ink-3 hover:bg-surface-2 hover:text-ink" title="Clear the class" aria-label="Clear the class" onClick={() => setCmpClass('')}>×</button>}
           </CmpCell>
         </div>
         <div className="mb-2 flex flex-wrap gap-1">
@@ -644,6 +645,7 @@ export default function Calls() {
               <option value="">All BDMs</option>
               {bdmList.map((m) => <option key={m.code} value={m.code}>{m.name} ({m.bdes})</option>)}
             </select>
+            {bdm && <button type="button" className="rounded px-1 text-ink-3 hover:bg-surface-2 hover:text-ink" title="Clear the BDM" aria-label="Clear the BDM" onClick={() => setBdm('')}>×</button>}
           </label>
         </div>
         <p className="text-[12px] text-ink-3">Two checks, one each way. They count different things, so their numbers do not match.{bdm ? ' BDM picked: actions by people not on Callyzer drop out.' : ''}</p>

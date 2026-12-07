@@ -178,7 +178,7 @@ export function DailyLines({ data, xKey, lines, format = fmtInt, onClick, twoLin
   };
   return (
     <ResponsiveContainer width="100%" height="100%">
-      <LineChart data={data} margin={{ top: 8, right: 12, left: -14, bottom: 0 }} onClick={(e) => { const l = (e as { activeLabel?: unknown } | null)?.activeLabel; if (l != null) onClick?.(String(l)); }} style={{ cursor: onClick ? 'pointer' : undefined }}>
+      <LineChart data={data} margin={{ top: 8, right: twoLineTicks ? 24 : 12, left: -14, bottom: 0 }} onClick={(e) => { const l = (e as { activeLabel?: unknown } | null)?.activeLabel; if (l != null) onClick?.(String(l)); }} style={{ cursor: onClick ? 'pointer' : undefined }}>
         <CartesianGrid vertical={false} stroke={ink.grid} />
         {/* at most ~20 date labels, evenly spaced and upright, so they never pile up (2026-11-26); every day is still a point */}
         <XAxis dataKey={xKey} {...axis} interval={Math.max(0, Math.ceil(data.length / 20) - 1)} tick={twoLineTicks ? tick2 : { fontSize: 11 }} height={twoLineTicks ? 36 : 24} />
