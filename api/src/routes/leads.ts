@@ -86,8 +86,15 @@ function explorerQuery(sql: Sql, where: Frag, sortCol: string, dirIn: Frag, page
              (array_agg(t.touch_point ORDER BY t.touch_at DESC, t.touch_id DESC) FILTER (WHERE t.is_pre_conversion))[1] AS last_touch_point
       FROM analytics.mv_touch_flat t WHERE t.lead_id = s.lead_id) ta ON true
     LEFT JOIN LATERAL (
-      SELECT vp.converted_at, vp.payment_count::int AS payment_count, vp.revenue
-      FROM analytics.v_lead_payment vp WHERE vp.lead_id = s.lead_id) pay ON true`;
+      -- this lead's numbers only (the keys of analytics.v_lead_payment, sql/078), each payment once. Not v_lead_payment itself: the planner
+      -- flattens that view into a join over every lead's payments (3-17 s for a 25-row page, 8 Dec 2026). ANY(ARRAY(...)) hands the
+      -- numbers to v_valid_payment_x as an index condition (0.6 s for 200 rows, same figures); a join on the keys took 52 s.
+      SELECT min(d.payment_date) AS converted_at, count(*)::int AS payment_count, sum(d.amount) AS revenue
+      FROM (SELECT DISTINCT ON (x.source, x.payment_id) x.payment_date, x.amount
+            FROM analytics.v_valid_payment_x x
+            WHERE x.phone_key = ANY (ARRAY(SELECT lp.phone_key FROM analytics.mv_lead_phone lp WHERE lp.lead_id = s.lead_id
+                                           UNION ALL SELECT ll.phone_key FROM analytics.mv_lead_lite ll
+                                           WHERE ll.lead_id = s.lead_id AND NOT ll.phone_valid AND ll.phone_key IS NOT NULL))) d) pay ON true`;
   return sql<Rec[]>`SELECT ${sql(LIST_COLS)} FROM (${inner}) x ORDER BY ${sql(sortCol)} ${dir}, lead_id`;
 }
 

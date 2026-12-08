@@ -18,7 +18,7 @@
 SET lock_timeout = '10s';
 ALTER TABLE salesforce.lead_master__c ADD COLUMN IF NOT EXISTS alternative_mobile_number__c text;
 RESET lock_timeout;
-@@
+
 -- every number of a lead that can match a payment: the main one exactly as before (sql/025 used phone_key(mobile) unconditionally),
 -- the second one only when it is a valid number different from the main one
 CREATE OR REPLACE VIEW analytics.v_lead_phone AS
@@ -29,13 +29,13 @@ SELECT l.id, analytics.phone_key(l.alternative_mobile_number__c), true, true
 FROM salesforce.lead_master__c l
 WHERE analytics.phone_key_valid(l.alternative_mobile_number__c)
   AND analytics.phone_key(l.alternative_mobile_number__c) IS DISTINCT FROM analytics.phone_key(l.mobile_number__c);
-@@
+
 -- the valid numbers only (what the site's lookups use: mv_lead_lite.phone_valid before); by lead and by number
 CREATE MATERIALIZED VIEW IF NOT EXISTS analytics.mv_lead_phone AS
 SELECT lead_id, phone_key, is_alt FROM analytics.v_lead_phone WHERE valid WITH DATA;
 CREATE UNIQUE INDEX IF NOT EXISTS mv_lead_phone_pk ON analytics.mv_lead_phone (lead_id, phone_key);
 CREATE INDEX IF NOT EXISTS mv_lead_phone_phone ON analytics.mv_lead_phone (phone_key, lead_id);
-@@
+
 -- ---------------------------------------------------------------- PART B (after hours)
 -- the lead's payments: through either number; one row per payment (an account whose own and alternative numbers are the lead's two
 -- numbers would otherwise count each payment twice). Same columns as sql/041.
@@ -59,10 +59,10 @@ FROM (SELECT DISTINCT ON (k.lead_id, x.source, x.payment_id) k.lead_id, x.*
       ORDER BY k.lead_id, x.source, x.payment_id, k.is_alt) vp
 LEFT JOIN app.core_batch b ON b.id = vp.batch_id
 GROUP BY vp.lead_id;
-@@
+
 DROP MATERIALIZED VIEW IF EXISTS analytics.mv_payer_first_touch_new; DROP MATERIALIZED VIEW IF EXISTS analytics.mv_payer_new;
 DROP MATERIALIZED VIEW IF EXISTS analytics.mv_user_lead_new; DROP MATERIALIZED VIEW IF EXISTS analytics.mv_lead_class_pay_new; DROP MATERIALIZED VIEW IF EXISTS analytics.mv_lead_credit_touch_new;
-@@
+
 CREATE MATERIALIZED VIEW analytics.mv_user_lead_new AS
 SELECT DISTINCT up.user_id,
     m.lead_id
@@ -71,7 +71,7 @@ SELECT DISTINCT up.user_id,
 WITH DATA;
 CREATE UNIQUE INDEX mv_user_lead_new_pk ON analytics.mv_user_lead_new (user_id, lead_id);
 CREATE INDEX mv_user_lead_new_lead ON analytics.mv_user_lead_new (lead_id, user_id);   -- new: the lead lists look accounts up by lead
-@@
+
 CREATE MATERIALIZED VIEW analytics.mv_lead_class_pay_new AS
 WITH b AS (
          SELECT cb.id,
@@ -91,7 +91,7 @@ WITH b AS (
 WITH DATA;
 CREATE UNIQUE INDEX mv_lead_class_pay_new_pk ON analytics.mv_lead_class_pay_new (lead_id, purchased_class, payment_date);
 CREATE INDEX mv_lead_class_pay_new_class ON analytics.mv_lead_class_pay_new (purchased_class, payment_date, lead_id);
-@@
+
 CREATE MATERIALIZED VIEW analytics.mv_lead_credit_touch_new AS
 WITH e AS (
          SELECT t.lead_id,
@@ -135,7 +135,7 @@ WITH e AS (
      LEFT JOIN payt y ON y.lead_id::text = a.lead_id::text
 WITH DATA;
 CREATE UNIQUE INDEX mv_lead_credit_touch_new_pk ON analytics.mv_lead_credit_touch_new (lead_id);
-@@
+
 CREATE MATERIALIZED VIEW analytics.mv_payer_new AS
 WITH pay AS (
          SELECT vp.user_id,
@@ -295,7 +295,7 @@ WITH DATA;
 CREATE UNIQUE INDEX mv_payer_new_pk ON analytics.mv_payer_new (user_id);
 CREATE INDEX mv_payer_new_last_pay ON analytics.mv_payer_new (last_payment_date);
 CREATE INDEX mv_payer_new_phone ON analytics.mv_payer_new (phone_key);
-@@
+
 -- built on mv_payer_new, so after the rename it reads the new mv_payer
 CREATE MATERIALIZED VIEW analytics.mv_payer_first_touch_new AS
 WITH lk AS (
@@ -364,7 +364,7 @@ WITH lk AS (
      LEFT JOIN pv ON pv.user_id = p.user_id
 WITH DATA;
 CREATE UNIQUE INDEX mv_payer_first_touch_new_pk ON analytics.mv_payer_first_touch_new (user_id);
-@@
+
 -- the swap: one short transaction; a long-running reader holding a lock makes it fail after 10 s instead of queueing the site behind it
 BEGIN;
 SET LOCAL lock_timeout = '10s';
@@ -388,10 +388,10 @@ ALTER INDEX analytics.mv_lead_class_pay_pk RENAME TO mv_lead_class_pay_old_pk; A
 ALTER INDEX analytics.mv_lead_class_pay_class RENAME TO mv_lead_class_pay_old_class; ALTER INDEX analytics.mv_lead_class_pay_new_class RENAME TO mv_lead_class_pay_class;
 ALTER INDEX analytics.mv_lead_credit_touch_pk RENAME TO mv_lead_credit_touch_old_pk; ALTER INDEX analytics.mv_lead_credit_touch_new_pk RENAME TO mv_lead_credit_touch_pk;
 COMMIT;
-@@
+
 DROP MATERIALIZED VIEW IF EXISTS analytics.mv_payer_first_touch_old; DROP MATERIALIZED VIEW IF EXISTS analytics.mv_payer_old;
 DROP MATERIALIZED VIEW IF EXISTS analytics.mv_user_lead_old; DROP MATERIALIZED VIEW IF EXISTS analytics.mv_lead_class_pay_old; DROP MATERIALIZED VIEW IF EXISTS analytics.mv_lead_credit_touch_old;
-@@
+
 -- refresh_all: mv_lead_phone right after mv_lead_lite (before mv_user_lead, which reads it); exactly once
 DO $$
 DECLARE d text;
