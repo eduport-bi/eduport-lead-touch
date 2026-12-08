@@ -52,8 +52,12 @@ function explorerQuery(sql: Sql, where: Frag, sortCol: string, dirIn: Frag, page
     sortJoin = sql`LEFT JOIN salesforce.lead_calls lc ON lc.lead_id = l.lead_id`;
     sortExpr = sortCol === 'calls' ? sql`COALESCE(lc.calls, 0)` : sql`lc.last_call_at`;
   } else {
-    // per lead over both of its numbers, each payment once (analytics.v_lead_payment, sql/077)
-    sortJoin = sql`LEFT JOIN analytics.v_lead_payment pay ON pay.lead_id = l.lead_id`;
+    // per lead over both of its numbers, each payment once. mv_lead_phone, not v_lead_payment: the view recomputes the numbers of
+    // every lead from the raw table (15 s for all leads), the materialized list takes about 1.4 s (sql/077)
+    sortJoin = sql`LEFT JOIN (SELECT d.lead_id, min(d.payment_date) AS converted_at, sum(d.amount) AS revenue
+                              FROM (SELECT DISTINCT ON (lp.lead_id, x.source, x.payment_id) lp.lead_id, x.payment_date, x.amount
+                                    FROM analytics.mv_lead_phone lp JOIN analytics.v_valid_payment_x x ON x.phone_key = lp.phone_key
+                                    ORDER BY lp.lead_id, x.source, x.payment_id) d GROUP BY d.lead_id) pay ON pay.lead_id = l.lead_id`;
     sortExpr = sortCol === 'revenue' ? sql`COALESCE(pay.revenue, 0)` : sortCol === 'days_to_convert' ? sql`(pay.converted_at - l.created_date)` : sql`pay.converted_at`;
   }
   const ids = sql`SELECT l.lead_id, ${sortExpr} AS sk FROM analytics.v_lead_conv l ${sortJoin} WHERE ${where}
