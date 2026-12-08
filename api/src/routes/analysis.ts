@@ -35,7 +35,8 @@ analysis.post('/analysis/phones', async (c) => {
                l.lead_source__c AS lead_source, l.lead_type__c AS lead_type, l.district__c AS district, l.city__c AS city, l.lm_reason__c AS lm_reason,
                l.best_ic_status__c AS best_ic_status, COALESCE(l.is_converted__c, false) AS sf_is_converted, l.touch_count__c AS sf_touch_count,
                COALESCE(l.is_duplicate__c, false) AS is_duplicate, COALESCE(u.name, l.ownerid::text) AS owner_name
-        FROM p JOIN salesforce.lead_master__c l ON analytics.phone_key(l.mobile_number__c) = p.phone_key
+        -- either number of the lead (sql/077)
+        FROM p JOIN analytics.mv_lead_phone lp ON lp.phone_key = p.phone_key JOIN salesforce.lead_master__c l ON l.id = lp.lead_id
         LEFT JOIN salesforce."user" u ON u.id::text = l.ownerid::text
         WHERE COALESCE(l.isdeleted, false) = false AND COALESCE(l.is_deleted__c, false) = false),
       pay AS (

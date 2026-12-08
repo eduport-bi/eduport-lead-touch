@@ -31,14 +31,19 @@ const VALID_ANY = (sql: Sql) => sql`hp.deleted = false AND hp.is_success = true 
 export function newLeadWhere(sql: Sql, f: Filters, p: Period | null, opts: { validPay?: boolean; scope?: string; skip?: string } = {}): Frag {
   // IST calendar days expressed as a range on the raw timestamp, so the creation-date index is used; p = null: no date window (Lead explorer)
   // scope 'union' (Total leads on the lead-created basis): created in the window OR touched in the window
+  // the touched side of the union: the touch IN the window must itself match the touch filters (touch point, campaign, medium, ...).
+  // Until 2026-12-08 any touch in the window counted, so a lead touched this week by, say, an App touch, that had filled a Google Form
+  // months ago, was counted under Google Form (Class 11 Commerce, 1-7 Dec: 679 leads, 354 of them with no Google Form touch that week;
+  // right answer 325). Filled in after the filter loop below, which builds the touch conditions.
+  const unionOf = (tc: Frag[]): Frag => sql`l.lead_id IN (SELECT m.lead_id FROM analytics.mv_lead_lite m
+                            WHERE m.created_at >= (${p!.from}::date)::timestamp AT TIME ZONE 'Asia/Kolkata' AND m.created_at < (${p!.to}::date + 1)::timestamp AT TIME ZONE 'Asia/Kolkata'
+                            UNION SELECT t.lead_id FROM analytics.mv_touch_flat t WHERE t.touch_date BETWEEN ${p!.from} AND ${p!.to}${tc.length ? sql` AND ${andAll(sql, tc)}` : sql``})`;
   const c: Frag[] = !p ? []
     : opts.scope === 'union'
       // one semi-join against the union of the two id sets. An OR of "created in range" with "= ANY(array of touched ids)" degraded to a
       // row-by-row array scan once both sides were large (800k leads x 190k ids = 96 s); IN (subquery) at the top level becomes a hash semi-join.
       // both id sets come from covering indexes (mv_lead_lite_created_inc, mv_touch_flat_date): no table pages are read for the union itself
-      ? [sql`l.lead_id IN (SELECT m.lead_id FROM analytics.mv_lead_lite m
-                            WHERE m.created_at >= (${p.from}::date)::timestamp AT TIME ZONE 'Asia/Kolkata' AND m.created_at < (${p.to}::date + 1)::timestamp AT TIME ZONE 'Asia/Kolkata'
-                            UNION SELECT t.lead_id FROM analytics.mv_touch_flat t WHERE t.touch_date BETWEEN ${p.from} AND ${p.to})`]
+      ? [unionOf([])]
       : [sql`l.created_at >= (${p.from}::date)::timestamp AT TIME ZONE 'Asia/Kolkata' AND l.created_at < (${p.to}::date + 1)::timestamp AT TIME ZONE 'Asia/Kolkata'`];
   if (f.dups !== '1') c.push(sql`l.is_duplicate = false`);
   if (f.paid) c.push(f.paid === 'paid' ? sql`l.is_paid_lead = true` : sql`l.is_paid_lead IS NOT TRUE`);
@@ -47,12 +52,12 @@ export function newLeadWhere(sql: Sql, f: Filters, p: Period | null, opts: { val
   if (f.foundation === '1') c.push(foundationCond(sql, sql`l.lead_id`));
   // validPay: the dashboard's conversion rule (valid payment, payment_method 0); otherwise any successful payment (payer table)
   const paid = opts.validPay
-    ? sql`EXISTS (SELECT 1 FROM analytics.v_valid_payment_x vp WHERE vp.phone_key = l.phone_key)`
-    : sql`EXISTS (SELECT 1 FROM analytics.mv_user_phone up JOIN analytics.mv_payer m ON m.user_id = up.user_id WHERE up.phone_key = l.phone_key)`;
+    ? sql`EXISTS (SELECT 1 FROM analytics.mv_lead_phone lp JOIN analytics.v_valid_payment_x vp ON vp.phone_key = lp.phone_key WHERE lp.lead_id = l.lead_id)`
+    : sql`EXISTS (SELECT 1 FROM analytics.mv_user_lead ul JOIN analytics.mv_payer m ON m.user_id = ul.user_id WHERE ul.lead_id = l.lead_id)`;
   if (f.converted === '1') c.push(paid);
   if (f.converted === '0') c.push(sql`NOT ${paid}`);
   if (f.pre_existing) {
-    const pre = sql`EXISTS (SELECT 1 FROM analytics.mv_user_phone up JOIN analytics.mv_payer m ON m.user_id = up.user_id WHERE up.phone_key = l.phone_key AND m.first_payment_date < l.created_date)`;
+    const pre = sql`EXISTS (SELECT 1 FROM analytics.mv_user_lead ul JOIN analytics.mv_payer m ON m.user_id = ul.user_id WHERE ul.lead_id = l.lead_id AND m.first_payment_date < l.created_date)`;
     c.push(f.pre_existing === '1' ? pre : sql`NOT ${pre}`);
   }
   const touch: Frag[] = [];
@@ -86,13 +91,38 @@ export function newLeadWhere(sql: Sql, f: Filters, p: Period | null, opts: { val
       if (LEAD_CONV_COLS.has(col)) c.push(inList(sql, 'l', col, vals));
       continue;
     }
-    const col = FLAT_COLS[k as keyof typeof FLAT_COLS];
-    if (col) touch.push(inList(sql, 't', col, vals));
   }
-  if (f.paid_touch) touch.push(f.paid_touch === 'paid' ? sql`t.is_paid_touch = true` : sql`t.is_paid_touch IS NOT TRUE`);
+  touch.push(...touchMatch(sql, f, opts.skip));
+  if (touch.length && p && opts.scope === 'union') c[0] = unionOf(touch);
   if (touch.length) c.push(sql`EXISTS (SELECT 1 FROM analytics.mv_touch_flat t WHERE t.lead_id = l.lead_id AND ${andAll(sql, touch)})`);
   return andAll(sql, c);
 }
+
+/** The touch filters (touch point, source, medium, campaign, staff, paid touch) as conditions on a touch row `t` of mv_touch_flat; [] = none.
+ *  Use them wherever a lead's touch IN THE WINDOW is looked up (first / last touch in the dates, touched that day, no touch in the dates):
+ *  a touch that does not match the filters must not bring a lead in or date it (2026-12-08, see unionOf above). */
+export function touchMatch(sql: Sql, f: Filters, skip?: string): Frag[] {
+  const out: Frag[] = [];
+  for (const k of LIST_KEYS) {
+    const vals = f[k];
+    if (!vals?.length || k === skip || isLeadDim(k)) continue;
+    const col = FLAT_COLS[k as keyof typeof FLAT_COLS];
+    if (col) out.push(inList(sql, 't', col, vals));
+  }
+  if (f.paid_touch) out.push(f.paid_touch === 'paid' ? sql`t.is_paid_touch = true` : sql`t.is_paid_touch IS NOT TRUE`);
+  return out;
+}
+/** Lead filters for a page whose dates are NOT lead dates (Call basis, the BDE activity check: the dates are call / action dates).
+ *  No touch filter: every lead (no date rule). With a touch filter (user, 2026-12-08): the lead counts only when it was created in the dates
+ *  or had a MATCHING touch in them, never for a matching touch before the dates ("whenever the lead touched or created, not before"). */
+export function newLeadWhereDated(sql: Sql, f: Filters, p: Period): Frag {
+  return touchMatch(sql, f).length ? newLeadWhere(sql, f, p, { scope: 'union' }) : newLeadWhere(sql, f, null);
+}
+/** touchMatch as an AND clause to append (empty when no touch filter is set) */
+export const andTouchMatch = (sql: Sql, f: Filters, skip?: string): Frag => {
+  const m = touchMatch(sql, f, skip);
+  return m.length ? sql` AND ${andAll(sql, m)}` : sql``;
+};
 
 /** Yet to connect (Overview, 2026-11-27; rule changed by the user 2026-12-05): the leads of Total leads (newLeadWhere: created in the window;
  *  touch-date basis: created in it OR touched in it) with their current LM stage and their CALL STATE since whatever brought them into the
@@ -118,9 +148,17 @@ export function yetRows(sql: Sql, f: Filters, p: Period, days: number): Frag {
                   ELSE 'none' END AS call
       FROM (SELECT l.lead_id, l.lead_stage AS stage, ${anchor} AS anchor, CASE WHEN l.phone_valid THEN l.phone_key END AS phone_key
             FROM analytics.mv_lead_lite l
-            ${touch ? sql`LEFT JOIN (SELECT t.lead_id, max(t.touch_date) AS last_touch FROM analytics.mv_touch_flat t WHERE t.touch_date BETWEEN ${p.from} AND ${p.to} GROUP BY 1) ft ON ft.lead_id = l.lead_id` : sql``}
+            ${touch ? sql`LEFT JOIN (SELECT t.lead_id, max(t.touch_date) AS last_touch FROM analytics.mv_touch_flat t WHERE t.touch_date BETWEEN ${p.from} AND ${p.to}${andTouchMatch(sql, f)} GROUP BY 1) ft ON ft.lead_id = l.lead_id` : sql``}
             WHERE ${newLeadWhere(sql, f, p, touch ? { scope: 'union' } : {})}) x
       LEFT JOIN analytics.mv_phone_call_hist cz ON cz.phone_key = x.phone_key) z`;
+}
+
+/** The day from which a lead's payments count as its conversion money (2026-12-08, same rule as conversion): its creation day, or on the
+ *  touch basis for Total leads (scope union) the earlier of its creation in the dates and its first matching touch in them. Alias l. */
+function leadAnchor(sql: Sql, f: Filters, p: Period | null | undefined, q: Record<string, string>): Frag {
+  if (!p || q.scope !== 'union' || f.basis === 'created') return sql`l.created_date`;
+  return sql`LEAST(CASE WHEN l.created_date BETWEEN ${p.from} AND ${p.to} THEN l.created_date END,
+                   (SELECT min(t.touch_date) FROM analytics.mv_touch_flat t WHERE t.lead_id = l.lead_id AND t.touch_date BETWEEN ${p.from} AND ${p.to}${andTouchMatch(sql, f)}))`;
 }
 
 /** a value picked on the summary (dim=...&value=...) at lead grain */
@@ -131,7 +169,7 @@ function dimCond(sql: Sql, q: Record<string, string>, f?: Filters, p?: Period | 
   if (dim === 'conv_untouched') {
     // the never-touched part of the Overview's Total converted (value 'after') / Converted before the window ('before'): no touch on record and
     // the first valid payment (dashboard rule) on/after the lead's creation day and not before the window start / before the window start
-    const fp = sql`(SELECT pp.first_pay FROM analytics.mv_phone_pay pp WHERE pp.phone_key = l.phone_key)`;   // precomputed per phone (sql/054)
+    const fp = sql`(SELECT min(pp.first_pay) FROM analytics.mv_lead_phone lp JOIN analytics.mv_phone_pay pp ON pp.phone_key = lp.phone_key WHERE lp.lead_id = l.lead_id)`;   // per phone (sql/054), either number of the lead (sql/077)
     const noTouch = sql`l.phone_valid AND NOT EXISTS (SELECT 1 FROM analytics.mv_touch_flat t WHERE t.lead_id = l.lead_id)`;
     const pp = f ? paymentPeriod(f) : null; const winFrom = pp?.from ?? p?.from ?? '1900-01-01';
     // purchased class: the date of the payment for the picked class (same rule as the Overview tiles)
@@ -174,8 +212,8 @@ function dimCond(sql: Sql, q: Record<string, string>, f?: Filters, p?: Period | 
   }
   if (dim === 'course' || dim === 'grade') {
     const keyExpr = dim === 'course' ? sql`COALESCE(hp.course_label, analytics.course_label(b.title, b.course_title, COALESCE(hp.enrollment_batch_id, hp.batch_id)))` : sql`COALESCE(hp.grade_label, b.grade_title, 'No Grade On Batch')`;
-    return sql`EXISTS (SELECT 1 FROM analytics.mv_user_phone up JOIN analytics.mv_payer m ON m.user_id = up.user_id JOIN analytics.v_payment_all hp ON hp.user_id = m.user_id LEFT JOIN app.core_batch b ON b.id = COALESCE(hp.enrollment_batch_id, hp.batch_id)
-                       WHERE up.phone_key = l.phone_key AND ${VALID_ANY(sql)} AND ${keyExpr} = ${value})`;
+    return sql`EXISTS (SELECT 1 FROM analytics.mv_user_lead ul JOIN analytics.v_payment_all hp ON hp.user_id = ul.user_id LEFT JOIN app.core_batch b ON b.id = COALESCE(hp.enrollment_batch_id, hp.batch_id)
+                       WHERE ul.lead_id = l.lead_id AND ${VALID_ANY(sql)} AND hp.payment_date >= ${leadAnchor(sql, f!, p, q)} AND ${keyExpr} = ${value})`;
   }
   const leadCol: Record<string, string> = { lead_stage: 'lead_stage', class_group: 'class_group', lead_source: 'lead_source', owner: 'owner_name', district: 'district', lm_reason: 'lm_reason', class_raw: 'class_raw', city: 'city' };
   if (leadCol[dim]) {
@@ -230,10 +268,17 @@ function leadQuery(sql: Sql, f: Filters, p: Period, q: Record<string, string>, p
   const dir = q.dir === 'asc' ? sql`ASC NULLS LAST` : sql`DESC NULLS LAST`;
   const base = sql`
     SELECT l.lead_id, l.lead_name, l.first_name, l.last_name, l.mobile, l.email, l.phone_key, l.created_at, l.created_date, l.lead_stage, l.class_raw, l.class_group,
-           l.lead_source, l.lead_type, l.priority, l.owner_name, l.district, l.city, l.lm_reason, l.best_ic_status, l.is_duplicate, l.sf_is_converted, l.sf_touch_count
+           l.lead_source, l.lead_type, l.priority, l.owner_name, l.district, l.city, l.lm_reason, l.best_ic_status, l.is_duplicate, l.sf_is_converted, l.sf_touch_count,
+           ${leadAnchor(sql, f, p, q)} AS anchor
     FROM analytics.v_lead_lite l WHERE ${where}`;
-  const pmSrc = sql`SELECT DISTINCT ON (up.phone_key) up.phone_key, m.user_id, m.first_payment_date, m.last_payment_date, m.revenue, m.courses
-               FROM analytics.mv_user_phone up JOIN analytics.mv_payer m ON m.user_id = up.user_id ORDER BY up.phone_key, m.last_payment_date DESC`;
+  // the lead's payments on/after its anchor (2026-12-08; was the latest payer account's lifetime figures): any payment method, any later date
+  const payAfter = (ref: string) => sql`LEFT JOIN LATERAL (
+        SELECT min(hp.user_id) AS user_id, min(hp.payment_date) AS first_payment_date, max(hp.payment_date) AS last_payment_date, sum(hp.amount) AS revenue,
+               string_agg(DISTINCT COALESCE(b.title, 'batch ' || hp.batch_id::text), ' | ') AS courses
+        FROM analytics.mv_user_lead ul JOIN analytics.v_payment_all hp ON hp.user_id = ul.user_id
+        LEFT JOIN app.core_batch b ON b.id = hp.batch_id
+        WHERE ul.lead_id = ${sql.unsafe(ref)}.lead_id AND ${VALID_ANY(sql)} AND hp.payment_date >= ${sql.unsafe(ref)}.anchor
+        HAVING count(*) > 0) pm ON true`;
   // touches (all dates) + the latest payer account on the phone
   const enrich = (src: Frag) => sql`
     SELECT s.*, ta.n_touches_all, ta.first_touch_any, ta.last_touch_any, ta.touch_points, ta.eps_id,
@@ -242,7 +287,7 @@ function leadQuery(sql: Sql, f: Filters, p: Period, q: Record<string, string>, p
     LEFT JOIN LATERAL (SELECT count(*)::int AS n_touches_all, min(t.touch_at) AS first_touch_any, max(t.touch_at) AS last_touch_any,
                               string_agg(DISTINCT t.touch_point, ', ') AS touch_points, max(t.app_user_id)::int AS eps_id
                        FROM analytics.mv_touch_flat t WHERE t.lead_id = s.lead_id) ta ON true
-    LEFT JOIN (${pmSrc}) pm ON pm.phone_key = s.phone_key`;
+    ${payAfter('s')}`;
   const paged = (src: Frag) => sql`
     SELECT s.*, count(*) OVER ()::int AS total_rows FROM (${src}) s
     ORDER BY ${sql(sortCol)} ${dir}, lead_id
@@ -255,9 +300,9 @@ function leadQuery(sql: Sql, f: Filters, p: Period, q: Record<string, string>, p
     last_call_at: { k: blendedCallKey(sql, 'last_call_at'), join: blendedCallJoins(sql, sql`b.lead_id`) },
     n_touches_all: { k: sql`(SELECT count(*)::int FROM analytics.mv_touch_flat t WHERE t.lead_id = b.lead_id)`, join: sql`` },
     last_touch_any: { k: sql`(SELECT max(t.touch_at) FROM analytics.mv_touch_flat t WHERE t.lead_id = b.lead_id)`, join: sql`` },
-    first_payment_date: { k: sql`pm.first_payment_date`, join: sql`LEFT JOIN (${pmSrc}) pm ON pm.phone_key = b.phone_key` },
-    last_payment_date: { k: sql`pm.last_payment_date`, join: sql`LEFT JOIN (${pmSrc}) pm ON pm.phone_key = b.phone_key` },
-    revenue: { k: sql`pm.revenue`, join: sql`LEFT JOIN (${pmSrc}) pm ON pm.phone_key = b.phone_key` },
+    first_payment_date: { k: sql`pm.first_payment_date`, join: payAfter('b') },
+    last_payment_date: { k: sql`pm.last_payment_date`, join: payAfter('b') },
+    revenue: { k: sql`pm.revenue`, join: payAfter('b') },
   };
   const kk = LEAD_SORT.has(sortCol) ? undefined : keyed[sortCol];
   const pagedK = (src: Frag) => sql`
@@ -269,7 +314,7 @@ function leadQuery(sql: Sql, f: Filters, p: Period, q: Record<string, string>, p
     : paged(enrich(base));
   return sql<Rec[]>`
     SELECT pg.lead_id, pg.lead_name,
-           COALESCE(pg.eps_id, pg.payer_user_id, (SELECT min(up.user_id) FROM analytics.mv_user_phone up WHERE up.phone_key = pg.phone_key))::int AS eps_id, pg.first_name, pg.last_name, pg.mobile, pg.email,
+           COALESCE(pg.eps_id, pg.payer_user_id, (SELECT min(ul.user_id) FROM analytics.mv_user_lead ul WHERE ul.lead_id = pg.lead_id))::int AS eps_id, pg.first_name, pg.last_name, pg.mobile, pg.email,
            pg.created_date::text AS lead_created_date, pg.lead_source, pg.lead_stage, pg.lead_type, pg.priority, pg.class_raw, pg.class_group,
            pg.district, pg.city, pg.owner_name, pg.best_ic_status, pg.lm_reason, pg.is_duplicate, pg.sf_is_converted, pg.sf_touch_count,
            COALESCE(pg.n_touches_all, 0) AS n_touches_all, pg.first_touch_any::text AS first_touch_any, pg.last_touch_any::text AS last_touch_any,
@@ -311,12 +356,15 @@ newLeads.get('/overview/new_leads/summary', (c) =>
     const rows = await sql<{ dim: string; key: string | null; leads: number; revenue: number | null }[]>`
       WITH sel AS (
         SELECT l.lead_id, l.phone_key, l.lead_stage, l.class_group, l.lead_source, l.owner_name, l.district, l.best_ic_status, l.lm_reason,
-               EXISTS (SELECT 1 FROM analytics.mv_touch_flat t WHERE t.lead_id = l.lead_id) AS touched
+               EXISTS (SELECT 1 FROM analytics.mv_touch_flat t WHERE t.lead_id = l.lead_id) AS touched, ${leadAnchor(sql, f, periods.current, q)} AS anchor
         FROM analytics.v_lead_lite l WHERE ${where}),
+      -- payers = leads with a payment on/after their anchor (and in the payment-date window when it is on); revenue = those payments
+      -- (2026-12-08; was every payment of the latest payer account, any date)
       pay AS (
-        SELECT DISTINCT ON (s.lead_id) s.lead_id, m.user_id, m.revenue
-        FROM sel s JOIN analytics.mv_user_phone up ON up.phone_key = s.phone_key JOIN analytics.mv_payer m ON m.user_id = up.user_id
-        ORDER BY s.lead_id, m.last_payment_date DESC)
+        SELECT s.lead_id, s.anchor, min(hp.user_id) AS user_id, sum(hp.amount) AS revenue
+        FROM sel s JOIN analytics.mv_user_lead ul ON ul.lead_id = s.lead_id JOIN analytics.v_payment_all hp ON hp.user_id = ul.user_id
+        WHERE ${VALID_ANY(sql)} AND hp.payment_date >= s.anchor ${payWin}
+        GROUP BY s.lead_id, s.anchor)
       SELECT '_total' AS dim, NULL::text AS key, count(*)::int AS leads, NULL::float8 AS revenue FROM sel
       UNION ALL
       SELECT '_touched', NULL, count(*) FILTER (WHERE touched)::int, NULL FROM sel
@@ -324,7 +372,6 @@ newLeads.get('/overview/new_leads/summary', (c) =>
       SELECT '_touches', NULL, (SELECT count(*) FROM analytics.mv_touch_flat t WHERE t.lead_id IN (SELECT lead_id FROM sel))::int, NULL
       UNION ALL
       SELECT '_payers', NULL, count(*)::int, sum(p.revenue)::float8 FROM pay p
-      ${pp ? sql`WHERE EXISTS (SELECT 1 FROM analytics.v_payment_all hp WHERE hp.user_id = p.user_id AND ${VALID_ANY(sql)} ${payWin})` : sql``}
       UNION ALL
       SELECT d.dim, d.key, count(*)::int, NULL
       FROM sel s LEFT JOIN salesforce.lead_calls c ON c.lead_id = s.lead_id
@@ -341,7 +388,7 @@ newLeads.get('/overview/new_leads/summary', (c) =>
       SELECT d.dim, d.key, count(DISTINCT pay.lead_id)::int, sum(hp.amount)::float8
       FROM pay JOIN analytics.v_payment_all hp ON hp.user_id = pay.user_id LEFT JOIN app.core_batch b ON b.id = COALESCE(hp.enrollment_batch_id, hp.batch_id)
       CROSS JOIN LATERAL (VALUES ('course', COALESCE(hp.course_label, analytics.course_label(b.title, b.course_title, COALESCE(hp.enrollment_batch_id, hp.batch_id)))), ('grade', COALESCE(hp.grade_label, b.grade_title, 'No Grade On Batch'))) AS d(dim, key)
-      WHERE ${VALID_ANY(sql)} ${payWin}
+      WHERE ${VALID_ANY(sql)} AND hp.payment_date >= pay.anchor ${payWin}
       GROUP BY d.dim, d.key`;
     const one = (dim: string) => rows.find((r) => r.dim === dim);
     const splits = SPLITS.map((s) => {

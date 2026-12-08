@@ -24,6 +24,8 @@ const LEAD_MASTER_FIELDS = [
   'Lead_Stage__c', 'Lead_Type__c', 'Priority__c', 'District__c', 'City__c', 'Ad_Platform__c',
   'Touch_Count__c', 'Is_Converted__c', 'Best_IC_Status__c', 'Is_Deleted__c', 'Is_Duplicate__c',
   'Parent_Lead_Master__c', 'LM_Reason__c', 'gclid__c', 'fbclid__c', 'Meta_Lead_ID__c',
+  // 2026-12-08: payments are matched on the lead's second number too (sql/077); old rows are filled once by SYNC_OBJECTS=alt_backfill
+  'Alternative_Mobile_Number__c',
 ];
 
 const LEAD_TOUCH_FIELDS = [

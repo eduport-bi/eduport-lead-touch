@@ -4,7 +4,7 @@ import type { AppEnv } from '../env';
 import type { Role } from '../env';
 import { handle, pct, intParam, csvStream, maskName, maskPhone } from '../http';
 import { paymentPeriod, todayIST, parseFilters, resolvePeriods, LIST_KEYS, type Filters, type Periods, type Frag } from '../filters';
-import { newLeadWhere } from './new_leads';
+import { newLeadWhere, newLeadWhereDated, andTouchMatch } from './new_leads';
 
 /**
  * GET /api/calls - Lead Call Analytics (2026-11-30). Callyzer calls of SALES staff only (sql/059), matched to Salesforce leads on the
@@ -14,7 +14,8 @@ import { newLeadWhere } from './new_leads';
  *   or touched in them). A lead "comes in" at its creation (Created basis), or at the earlier of its creation in the dates and its first
  *   touch in the dates (Touch basis). Its calls = Sales calls to its number from that moment to now.
  * cbasis=call: every Sales call dated in the range, matched to its lead (one lead per number: the latest created); the lead comes in at
- *   its first call in the range, and its calls are its calls in the range.
+ *   its first call in the range, and its calls are its calls in the range. With a touch filter (touch point, campaign, ...) the lead must
+ *   also be created in the range or have a matching touch in it; a matching touch before the range does not count (2026-12-08).
  * Converted = the lead's first valid payment (analytics.mv_phone_pay) on or after the day it came in; with the payment-date window on,
  *   that payment must also be inside it.
  * Call filters: by=owner (only calls by the lead's owner: Salesforce User.EmployeeNumber = Callyzer employee_code, sql/060),
@@ -135,7 +136,7 @@ async function runCalls(sql: Sql, f: Filters, periods: Periods, q: Record<string
         FROM (SELECT c.number_last10 AS phone_key, min(c.started_at) AS first_call FROM callyzer.calls c
               WHERE c.started_at >= ${fromTs} AND c.started_at < ${toTs} AND c.is_sales GROUP BY 1) fc
         JOIN analytics.mv_lead_lite l ON l.phone_key = fc.phone_key AND l.phone_valid
-        WHERE ${newLeadWhere(sql, f, null)}
+        WHERE ${newLeadWhereDated(sql, f, p)}
         ORDER BY l.phone_key, l.created_at DESC, l.lead_id DESC`
       : sql`
         SELECT l.lead_id, CASE WHEN l.phone_valid THEN l.phone_key END AS phone_key, l.lead_source, l.class_raw, l.class_group, l.owner_id, l.owner_name, l.lead_stage,
@@ -143,7 +144,7 @@ async function runCalls(sql: Sql, f: Filters, periods: Periods, q: Record<string
                  ? sql`LEAST(CASE WHEN l.created_at >= ${fromTs} AND l.created_at < ${toTs} THEN l.created_at END, ft.first_touch)`
                  : sql`l.created_at`} AS came_in
         FROM analytics.mv_lead_lite l
-        ${touch ? sql`LEFT JOIN (SELECT t.lead_id, min(t.touch_at) AS first_touch FROM analytics.mv_touch_flat t WHERE t.touch_date BETWEEN ${p.from} AND ${p.to} GROUP BY 1) ft ON ft.lead_id = l.lead_id` : sql``}
+        ${touch ? sql`LEFT JOIN (SELECT t.lead_id, min(t.touch_at) AS first_touch FROM analytics.mv_touch_flat t WHERE t.touch_date BETWEEN ${p.from} AND ${p.to}${andTouchMatch(sql, f)} GROUP BY 1) ft ON ft.lead_id = l.lead_id` : sql``}
         WHERE ${newLeadWhere(sql, f, p, touch ? { scope: 'union' } : {})}`;
     // the Sales calls that count for a lead
     const callCond = sql`c.is_sales
@@ -279,7 +280,7 @@ async function runCalls(sql: Sql, f: Filters, periods: Periods, q: Record<string
     const mainQ = sql<Record<string, unknown>[]>`
       -- (2026-12-02) the lead's first payment rides on the lead step: a separate pa CTE joined back twice made the planner expect 20 million
       -- leads (130k in fact) and pick disk-heavy sorts for every card
-      WITH l AS MATERIALIZED (SELECT l0.*, (SELECT pp.first_pay FROM analytics.mv_phone_pay pp WHERE pp.phone_key = l0.phone_key ${payCond}) AS first_pay FROM (${leadSet}) l0),
+      WITH l AS MATERIALIZED (SELECT l0.*, (SELECT min(pp.first_pay) FROM analytics.mv_lead_phone lp JOIN analytics.mv_phone_pay pp ON pp.phone_key = lp.phone_key WHERE lp.lead_id = l0.lead_id ${payCond}) AS first_pay FROM (${leadSet}) l0),
       c AS MATERIALIZED (
         SELECT l.lead_id, l.phone_key, l.came_in, l.first_pay, c.call_id, c.started_at, c.duration_sec, c.call_type, c.is_connected, c.employee_code
         FROM l JOIN callyzer.calls c ON c.number_last10 = l.phone_key AND ${callCond}
@@ -428,7 +429,7 @@ async function runCalls(sql: Sql, f: Filters, periods: Periods, q: Record<string
            LEFT JOIN (SELECT x.d, count(*) AS leads FROM (
                         SELECT m.lead_id, (m.created_at AT TIME ZONE 'Asia/Kolkata')::date AS d FROM analytics.mv_lead_lite m
                          WHERE m.created_at >= ${fromTs} AND m.created_at < ${toTs}
-                        UNION SELECT t.lead_id, t.touch_date FROM analytics.mv_touch_flat t WHERE t.touch_date BETWEEN ${p.from} AND ${p.to}) x
+                        UNION SELECT t.lead_id, t.touch_date FROM analytics.mv_touch_flat t WHERE t.touch_date BETWEEN ${p.from} AND ${p.to}${andTouchMatch(sql, f)}) x
                       JOIN analytics.mv_lead_lite l ON l.lead_id = x.lead_id
                       WHERE ${newLeadWhere(sql, f, null)} GROUP BY 1) ng ON ng.d = gs.day::date) x)` : sql`NULL::json`} AS daily,
         ${want('results') ? sql`(SELECT COALESCE(json_agg(x), '[]') FROM (
@@ -558,7 +559,7 @@ calls.get('/calls/activity', (c) =>
       WITH s AS MATERIALIZED (SELECT upper(btrim(employee_code)) AS code, max(name) AS name FROM callyzer.employees WHERE department = 'Sales' GROUP BY 1),
       ev AS MATERIALIZED (
         SELECT b.*, l.lead_source, l.class_group, l.lead_stage FROM analytics.mv_bde_checks b JOIN analytics.mv_lead_lite l ON l.lead_id = b.lead_id
-        WHERE b.at >= ${fromTs} AND b.at < ${toTs} AND ${inTeam(sql`b.code`)} AND ${newLeadWhere(sql, f, null)}),
+        WHERE b.at >= ${fromTs} AND b.at < ${toTs} AND ${inTeam(sql`b.code`)} AND ${newLeadWhereDated(sql, f, p)}),
       r AS (SELECT ev.*, CASE WHEN ev.need = 'dial' THEN ev.dialed ELSE ev.connected END AS ok, s.name AS bde
             FROM ev LEFT JOIN s ON s.code = ev.code WHERE ev.linked AND ev.phone_key IS NOT NULL),
       cmpd AS MATERIALIZED (
@@ -570,7 +571,7 @@ calls.get('/calls/activity', (c) =>
                (bool_or(d.logged) AND NOT bool_and(d.logged)) AS later_not_logged   -- logged after an earlier call, nothing after a later one
         FROM analytics.mv_bde_call_log d
         WHERE d.day BETWEEN ${p.from} AND ${p.to} AND ${inTeam(sql`d.code`)}
-          AND EXISTS (SELECT 1 FROM analytics.mv_lead_lite l WHERE l.phone_key = d.phone_key AND l.phone_valid AND ${newLeadWhere(sql, f, null)})
+          AND EXISTS (SELECT 1 FROM analytics.mv_lead_lite l WHERE l.phone_key = d.phone_key AND l.phone_valid AND ${newLeadWhereDated(sql, f, p)})
         GROUP BY d.code, d.phone_key, d.day)
       SELECT
         (SELECT row_to_json(x) FROM (SELECT count(*)::int AS actions, count(*) FILTER (WHERE ok)::int AS ok,

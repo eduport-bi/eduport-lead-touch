@@ -52,8 +52,8 @@ function explorerQuery(sql: Sql, where: Frag, sortCol: string, dirIn: Frag, page
     sortJoin = sql`LEFT JOIN salesforce.lead_calls lc ON lc.lead_id = l.lead_id`;
     sortExpr = sortCol === 'calls' ? sql`COALESCE(lc.calls, 0)` : sql`lc.last_call_at`;
   } else {
-    sortJoin = sql`LEFT JOIN (SELECT vp.phone_key, min(vp.payment_date) AS converted_at, sum(vp.amount) AS revenue
-                              FROM analytics.v_valid_payment_x vp WHERE vp.phone_key IS NOT NULL GROUP BY vp.phone_key) pay ON pay.phone_key = l.phone_key`;
+    // per lead over both of its numbers, each payment once (analytics.v_lead_payment, sql/077)
+    sortJoin = sql`LEFT JOIN analytics.v_lead_payment pay ON pay.lead_id = l.lead_id`;
     sortExpr = sortCol === 'revenue' ? sql`COALESCE(pay.revenue, 0)` : sortCol === 'days_to_convert' ? sql`(pay.converted_at - l.created_date)` : sql`pay.converted_at`;
   }
   const ids = sql`SELECT l.lead_id, ${sortExpr} AS sk FROM analytics.v_lead_conv l ${sortJoin} WHERE ${where}
@@ -82,8 +82,8 @@ function explorerQuery(sql: Sql, where: Frag, sortCol: string, dirIn: Frag, page
              (array_agg(t.touch_point ORDER BY t.touch_at DESC, t.touch_id DESC) FILTER (WHERE t.is_pre_conversion))[1] AS last_touch_point
       FROM analytics.mv_touch_flat t WHERE t.lead_id = s.lead_id) ta ON true
     LEFT JOIN LATERAL (
-      SELECT min(vp.payment_date) AS converted_at, count(*)::int AS payment_count, sum(vp.amount) AS revenue
-      FROM analytics.v_valid_payment_x vp WHERE vp.phone_key = s.phone_key) pay ON true`;
+      SELECT vp.converted_at, vp.payment_count::int AS payment_count, vp.revenue
+      FROM analytics.v_lead_payment vp WHERE vp.lead_id = s.lead_id) pay ON true`;
   return sql<Rec[]>`SELECT ${sql(LIST_COLS)} FROM (${inner}) x ORDER BY ${sql(sortCol)} ${dir}, lead_id`;
 }
 
@@ -144,7 +144,8 @@ leads.get('/leads/:id{[a-zA-Z0-9]+}', (c) =>
     // filtering, which took 30-80 s on the throttled database; here each statement touches only this lead's rows.
     // the lead's phone key and first valid payment, as fragments, so all six statements can run at the same time
     const pk = sql`(SELECT analytics.phone_key(mobile_number__c) FROM salesforce.lead_master__c WHERE id = ${id} AND analytics.phone_key_valid(mobile_number__c))`;
-    const convAt = sql`(SELECT min(vp.payment_date) FROM analytics.v_valid_payment_x vp WHERE vp.phone_key = ${pk})`;
+    const convAt = sql`(SELECT vp.converted_at FROM analytics.v_lead_payment vp WHERE vp.lead_id = ${id})`;   // both numbers (sql/077)
+    const keys = sql`(SELECT lp.phone_key FROM analytics.mv_lead_phone lp WHERE lp.lead_id = ${id})`;
     const leadQ = sql<Rec[]>`
       WITH l AS (
         SELECT l.id AS lead_id, l.name AS lead_name, l.createddate AS created_at, analytics.ist_date(l.createddate) AS created_date,
@@ -159,15 +160,15 @@ leads.get('/leads/:id{[a-zA-Z0-9]+}', (c) =>
         FROM salesforce.lead_master__c l LEFT JOIN salesforce."user" u ON u.id::text = l.ownerid::text
         WHERE l.id = ${id} AND COALESCE(l.is_deleted__c, false) = false AND COALESCE(l.isdeleted, false) = false),
       p AS (
-        SELECT min(vp.payment_date) AS converted_at, count(*)::int AS payment_count, COALESCE(sum(vp.amount), 0)::float8 AS revenue,
-               max(vp.payment_date) AS last_payment_date, min(vp.user_id)::int AS app_user_id
-        FROM l JOIN analytics.v_valid_payment_x vp ON vp.phone_key = l.phone_key AND l.phone_valid),
+        SELECT max(vp.converted_at) AS converted_at, COALESCE(max(vp.payment_count), 0)::int AS payment_count, COALESCE(max(vp.revenue), 0)::float8 AS revenue,
+               max(vp.last_payment_date) AS last_payment_date, max(vp.app_user_id)::int AS app_user_id
+        FROM analytics.v_lead_payment vp WHERE vp.lead_id = ${id}),
       t AS (
         SELECT count(*)::int AS total_touches, count(*) FILTER (WHERE m.is_pre_conversion)::int AS valid_touches,
                min(m.touch_at) AS first_touch_at, max(m.touch_at) AS last_touch_any_at
         FROM analytics.mv_touch_flat m WHERE m.lead_id = ${id}),
       -- EPS ID = the app account on the lead's phone or alternative number (the paying account first, else any account, as on the Analysis page)
-      a AS (SELECT min(cu.user_id)::int AS acct_user_id FROM l JOIN analytics.mv_user_phone cu ON cu.phone_key = l.phone_key AND l.phone_valid)
+      a AS (SELECT min(ul.user_id)::int AS acct_user_id FROM analytics.mv_user_lead ul WHERE ul.lead_id = ${id})
       SELECT l.*, (p.payment_count > 0) AS converted, p.converted_at::text, p.payment_count, p.revenue, p.last_payment_date::text, p.app_user_id,
              COALESCE(p.app_user_id, a.acct_user_id) AS eps_id,
              (p.converted_at - l.created_date) AS days_to_convert, (p.converted_at < l.created_date) AS pre_existing_customer,
@@ -215,7 +216,7 @@ leads.get('/leads/:id{[a-zA-Z0-9]+}', (c) =>
                  WHERE ic.lead_master__c = ${id} AND ic.isdeleted = false ORDER BY ic.createddate`,
       // every successful payment of the accounts on this number (any payment method, app + Ujra). counted = the dashboard's conversion rule
       // (payment_method 0); the other methods are shown so the lead's payment history is complete, e.g. a renewal paid through method 1
-      sql<Rec[]>`SELECT vp.payment_id, vp.payment_date::text, COALESCE(b.course_title, vp.course_label) AS course,
+      sql<Rec[]>`SELECT * FROM (SELECT DISTINCT ON (vp.source, vp.payment_id) vp.payment_id, vp.payment_date::text, COALESCE(b.course_title, vp.course_label) AS course,
                             COALESCE(b.title, CASE WHEN vp.source = 'ujra' THEN 'Ujra (' || vp.matched_by || ')' END) AS batch, vp.source,
                             CASE WHEN vp.source = 'ujra' THEN 'ujra' WHEN vp.payment_method = 0 THEN 'app' ELSE 'app method ' || vp.payment_method::text END AS method,
                             (vp.payment_method = 0) AS counted,
@@ -224,23 +225,25 @@ leads.get('/leads/:id{[a-zA-Z0-9]+}', (c) =>
                      FROM analytics.v_paid_any_x vp
                      LEFT JOIN app.home_payment hp ON vp.source = 'app' AND hp.id = vp.payment_id
                      LEFT JOIN app.core_batch b ON b.id = vp.batch_id
-                     WHERE vp.phone_key = ${pk} ORDER BY vp.payment_date, vp.payment_id LIMIT 100`,
+                     WHERE vp.phone_key IN ${keys} ORDER BY vp.source, vp.payment_id) z ORDER BY z.payment_date, z.payment_id LIMIT 100`,
       // per-lead call summary (salesforce.lead_calls, reduced from the Salesforce call log since May 2026)
       sql<Rec[]>`SELECT c.calls, c.first_call_at::text AS first_call_at, c.last_call_at::text AS last_call_at, c.last_reason, c.last_comment, c.last_subject, u.name AS last_owner
                  FROM salesforce.lead_calls c LEFT JOIN salesforce."user" u ON u.id = c.last_owner_id WHERE c.lead_id = ${id}`,
       // other leads of the same person: on this number, or on any other number of the app / Ujra accounts that carry this number
       // (alternative number, Ujra numbers). matched_on says which number; converted is per lead's own number.
       sql<Rec[]>`WITH keys AS (
-                       SELECT ${pk}::text AS phone_key, 'same number'::text AS matched_on
+                       SELECT lp.phone_key, CASE WHEN lp.is_alt THEN 'second number' ELSE 'same number' END AS matched_on FROM analytics.mv_lead_phone lp WHERE lp.lead_id = ${id}
                        UNION
                        SELECT up2.phone_key, up2.kind FROM analytics.mv_user_phone up JOIN analytics.mv_user_phone up2 ON up2.user_id = up.user_id
-                       WHERE up.phone_key = ${pk} AND up2.phone_key <> ${pk})
+                       WHERE up.phone_key IN ${keys} AND up2.phone_key NOT IN ${keys}),
+                     kl AS (SELECT DISTINCT ON (lp2.lead_id) lp2.lead_id, k.matched_on FROM keys k JOIN analytics.mv_lead_phone lp2 ON lp2.phone_key = k.phone_key
+                            ORDER BY lp2.lead_id, (k.matched_on = 'same number') DESC, (k.matched_on = 'second number') DESC, k.matched_on)
                      SELECT l.id AS lead_id, l.name AS lead_name, analytics.ist_date(l.createddate)::text AS created_date,
                             COALESCE(NULLIF(btrim(l.lead_source__c), ''), '(blank)') AS lead_source, COALESCE(NULLIF(btrim(l.lead_stage__c), ''), '(blank)') AS lead_stage,
                             COALESCE(l.is_duplicate__c, false) AS is_duplicate,
-                            EXISTS (SELECT 1 FROM analytics.v_valid_payment_x vp WHERE vp.phone_key = k.phone_key) AS converted,
+                            EXISTS (SELECT 1 FROM analytics.v_lead_payment vp WHERE vp.lead_id = l.id) AS converted,
                             l.mobile_number__c AS mobile, k.matched_on
-                     FROM keys k JOIN salesforce.lead_master__c l ON analytics.phone_key(l.mobile_number__c) = k.phone_key
+                     FROM kl k JOIN salesforce.lead_master__c l ON l.id = k.lead_id
                      WHERE l.id <> ${id} AND COALESCE(l.is_deleted__c, false) = false AND COALESCE(l.isdeleted, false) = false
                      ORDER BY l.createddate LIMIT 20`,,
       // (2026-12-02) the calls actually made, from Callyzer (Sales staff, matched on the phone number, history from 16 Oct 2026)

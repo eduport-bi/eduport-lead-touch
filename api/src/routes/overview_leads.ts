@@ -39,6 +39,12 @@ const COLS = [
 ];
 
 const VALID_PAY = (sql: Sql) => sql`hp.payment_method = 0 AND hp.deleted = false AND hp.is_success = true AND hp.payment_success = true`;
+/** Money after the touch (user, 2026-12-08): revenue, fee received and proposed fee count only payments ON OR AFTER the lead's anchor, the
+ *  same rule as conversion. Anchor = its first touch in the selection (touch basis) or its creation day (created basis). As an aggregate over
+ *  the lead's touch rows t (GROUP BY t.lead_id). */
+const anchorAgg = (sql: Sql, f: Filters): Frag => (f.basis === 'created' ? sql`max(t.lead_created_date)` : sql`min(t.touch_date)`);
+/** sort keys that are payment figures: worked out after the touch for every lead of the selection before paging */
+const PAY_SORT = new Set(['revenue', 'converted_at', 'last_payment_date']);
 
 function dimCond(sql: Sql, q: Record<string, string>, f?: Filters, p?: Period | null): Frag {
   const dim = q.dim; const value = q.value;
@@ -75,7 +81,7 @@ function dimCond(sql: Sql, q: Record<string, string>, f?: Filters, p?: Period | 
     // correlated subquery was planned badly and hit the 90 s statement timeout.
     const ay = sql`COALESCE((SELECT NULLIF(btrim(b.academic_year), '')
                              FROM analytics.v_valid_payment_x vp LEFT JOIN app.core_batch b ON b.id = vp.batch_id
-                             WHERE vp.phone_key = m.phone_key AND NULLIF(btrim(b.academic_year), '') IS NOT NULL
+                             WHERE vp.phone_key IN (SELECT lp.phone_key FROM analytics.mv_lead_phone lp WHERE lp.lead_id = m.lead_id) AND NULLIF(btrim(b.academic_year), '') IS NOT NULL
                              ORDER BY vp.payment_date DESC, vp.payment_time DESC NULLS LAST, vp.payment_id DESC LIMIT 1), '(no academic year)')`;
     const w = f ? flatWhere(sql, f, p ?? null) : sql`true`;
     let test: Frag;
@@ -143,7 +149,11 @@ function metricHaving(sql: Sql, metric: Metric, p: Period, f?: Filters, q: Recor
     }
     // the two average-touches tiles cover the touched leads of Total converted (2026-11-27)
     case 'avg_alltime': case 'avg_window': return f ? sql`bool_or(${convAfterCond(sql, f, paymentPeriod(f)?.from ?? p.from)})` : sql`bool_or(t.converted AND t.is_pre_conversion AND t.converted_at >= ${p.from})`;
-    case 'fee_paid': return sql`true`;   // the payment condition is part of the row selection (feeLeads)
+    // the payment condition is part of the row selection (feeLeads); here: that payment is also on/after the lead's anchor (2026-12-08)
+    case 'fee_paid': { if (!f) return sql`true`; const win = paymentPeriod(f) ?? p;
+      return sql`EXISTS (SELECT 1 FROM analytics.mv_user_lead ul JOIN analytics.v_payment_all hp ON hp.user_id = ul.user_id
+                         WHERE ul.lead_id = t.lead_id AND ${VALID_PAY(sql)} AND hp.payment_date BETWEEN ${win.from} AND ${win.to}
+                           AND hp.payment_date >= ${anchorAgg(sql, f)})`; }
     default: return sql`true`;
   }
 }
@@ -169,14 +179,12 @@ const feeWindow = (f: Filters, p: Period): Period => paymentPeriod(f) ?? p;
 
 /** leads whose app accounts have a valid payment (payment_method 0) inside the fee window; built from the payments side (a few thousand rows) */
 function feeLeads(sql: Sql, win: Period): Frag {
+  // account -> lead through any number of the account and either number of the lead (analytics.mv_user_lead, sql/077)
   return sql`t.lead_id IN (
-    SELECT m.id
+    SELECT ul.lead_id
     FROM analytics.v_payment_all hp
-    JOIN app.home_customuser u ON u.id = hp.user_id AND u.is_deleted = false
-    CROSS JOIN LATERAL (VALUES (analytics.phone_key(u.phone)),
-                               (CASE WHEN analytics.phone_key_valid(u.alternative_number) THEN analytics.phone_key(u.alternative_number) END)) AS v(pk)
-    JOIN salesforce.lead_master__c m ON analytics.phone_key(m.mobile_number__c) = v.pk
-    WHERE ${VALID_PAY(sql)} AND hp.payment_date BETWEEN ${win.from} AND ${win.to} AND v.pk IS NOT NULL)`;
+    JOIN analytics.mv_user_lead ul ON ul.user_id = hp.user_id
+    WHERE ${VALID_PAY(sql)} AND hp.payment_date BETWEEN ${win.from} AND ${win.to})`;
 }
 
 /** the selection shared by the list, the CSV and the summary: touch-row condition + per-lead GROUP BY / HAVING */
@@ -196,13 +204,15 @@ function leadQuery(sql: Sql, f: Filters, periods: { current: Period }, q: Record
   const sortCol = SORTABLE[q.sort ?? ''] ?? (metric.startsWith('stale') ? 'last_touch_in_window' : 'touches_in_window');
   const dir = q.dir === 'asc' ? sql`ASC NULLS LAST` : sql`DESC NULLS LAST`;
   const callSort = CALL_SORT_KEYS.has(sortCol) ? (sortCol as 'calls' | 'first_call_at' | 'last_call_at') : null;
+  const paySort = PAY_SORT.has(sortCol) ? sortCol : null;
+  const payKey = paySort === 'revenue' ? sql`sum(hp.amount)` : paySort === 'converted_at' ? sql`min(hp.payment_date)` : sql`max(hp.payment_date)`;
   return sql<Rec[]>`
     WITH sel AS (
       SELECT t.lead_id, count(*)::int AS touches_in_window, max(t.n_touches_all)::int AS n_touches_all,
              min(t.touch_at) AS first_touch_in_window, max(t.touch_at) AS last_touch_in_window,
              max(t.lead_name) AS lead_name, max(t.lead_created_date) AS lead_created_date, max(t.lead_stage) AS lead_stage, max(t.class_raw) AS class_raw,
              max(t.lead_source) AS lead_source, max(t.owner_name) AS owner_name, max(t.district) AS district,
-             max(t.converted_at) AS converted_at, max(t.last_payment_date) AS last_payment_date, max(t.revenue) AS revenue
+             ${anchorAgg(sql, f)} AS anchor
       FROM analytics.mv_touch_flat t
       WHERE ${pick}
       GROUP BY t.lead_id
@@ -211,19 +221,22 @@ function leadQuery(sql: Sql, f: Filters, periods: { current: Period }, q: Record
     -- (2026-12-02) a sort on a call column: only that value for every lead of sel (_k), then the page (was: every column for every lead)
     pg AS (
       SELECT s.*, count(*) OVER ()::int AS total_rows
-      FROM ${callSort ? sql`(SELECT sel.*, ${blendedCallKey(sql, callSort)} AS _k FROM sel ${blendedCallJoins(sql, sql`sel.lead_id`)}) s` : sql`sel s`}
-      ORDER BY ${callSort ? sql`_k` : sql(sortCol)} ${dir}, lead_id
+      FROM ${callSort ? sql`(SELECT sel.*, ${blendedCallKey(sql, callSort)} AS _k FROM sel ${blendedCallJoins(sql, sql`sel.lead_id`)}) s`
+        : paySort ? sql`(SELECT sel.*, (SELECT ${payKey} FROM analytics.mv_user_lead ul JOIN analytics.v_payment_all hp ON hp.user_id = ul.user_id
+                                       WHERE ul.lead_id = sel.lead_id AND ${VALID_PAY(sql)} AND hp.payment_date >= sel.anchor) AS _k FROM sel) s`
+        : sql`sel s`}
+      ORDER BY ${callSort || paySort ? sql`_k` : sql(sortCol)} ${dir}, lead_id
       ${page ? sql`LIMIT ${page.limit} OFFSET ${page.offset}` : sql``}
     )
     SELECT pg.lead_id, pg.lead_name,
-           COALESCE(x.eps_id, (SELECT min(up.user_id) FROM analytics.mv_user_phone up WHERE up.phone_key = analytics.phone_key(l.mobile_number__c)))::int AS eps_id,
+           COALESCE(x.eps_id, (SELECT min(ul.user_id) FROM analytics.mv_user_lead ul WHERE ul.lead_id = pg.lead_id))::int AS eps_id,
            l.first_name__c AS first_name, l.last_name__c AS last_name, l.mobile_number__c AS mobile, l.email__c AS email,
            pg.lead_created_date::text AS lead_created_date, pg.lead_source, pg.lead_stage, x.lead_type, x.priority, pg.class_raw, x.class_group,
            pg.district, x.city, pg.owner_name, x.best_ic_status, x.lm_reason, x.is_duplicate,
            pg.touches_in_window, pg.n_touches_all, pg.first_touch_in_window::text AS first_touch_in_window, pg.last_touch_in_window::text AS last_touch_in_window,
            la.last_touch_any::text AS last_touch_any, floor(EXTRACT(epoch FROM now() - la.last_touch_any) / 86400)::int AS days_since_last_touch,
            x.touch_points, x.sources, x.staff, x.tab_converted, x.first_touch_point, x.last_any_touch_point, x.last_touch_point, x.converted_first, x.converted,
-           pg.converted_at::text AS converted_at, pg.last_payment_date::text AS last_payment_date, pg.revenue::float8 AS revenue, x.courses,
+           fp.first_pay::text AS converted_at, fp.last_pay::text AS last_payment_date, fp.revenue::float8 AS revenue, x.courses,
            x.sf_is_converted, x.sf_touch_count,
            ss.stage_since::text AS stage_since,
            (SELECT count(*)::int FROM analytics.mv_touch_flat t3 WHERE t3.lead_id = pg.lead_id AND t3.touch_at > ss.stage_since) AS touches_after_stage,
@@ -236,14 +249,18 @@ function leadQuery(sql: Sql, f: Filters, periods: { current: Period }, q: Record
     JOIN salesforce.lead_master__c l ON l.id = pg.lead_id
     JOIN LATERAL (SELECT max(t2.touch_at) AS last_touch_any FROM analytics.mv_touch_flat t2 WHERE t2.lead_id = pg.lead_id) la ON true
     LEFT JOIN LATERAL (
-      -- payments of the lead's app accounts inside the fee window; proposed fee = fee - discount, each enrollment once
-      SELECT count(*)::int AS payments_in_range, COALESCE(sum(x.amount), 0)::float8 AS fee_received,
-             COALESCE(sum(x.prop) FILTER (WHERE x.rn = 1), 0)::float8 AS proposed_fee
-      FROM (SELECT hp.amount, hp.enrollment_fee - COALESCE(hp.enrollment_discount, 0) AS prop,
-                   row_number() OVER (PARTITION BY COALESCE(hp.enrollment_id::text, 'p' || hp.id::text) ORDER BY hp.id) AS rn
-            FROM analytics.mv_user_phone up JOIN analytics.v_payment_all hp ON hp.user_id = up.user_id
-            WHERE up.phone_key = analytics.phone_key(l.mobile_number__c) AND ${VALID_PAY(sql)}
-              AND hp.payment_date BETWEEN ${feeWindow(f, periods.current).from} AND ${feeWindow(f, periods.current).to}) x) fp ON true
+      -- payments of the lead's app accounts ON OR AFTER its anchor (2026-12-08): revenue / first / last payment = any later date; fee received
+      -- and proposed fee = those inside the fee window too. Proposed fee = fee - discount, each enrollment once.
+      SELECT count(*) FILTER (WHERE x.in_win)::int AS payments_in_range, COALESCE(sum(x.amount) FILTER (WHERE x.in_win), 0)::float8 AS fee_received,
+             COALESCE(sum(x.prop) FILTER (WHERE x.rn = 1), 0)::float8 AS proposed_fee,
+             sum(x.amount)::float8 AS revenue, min(x.payment_date) AS first_pay, max(x.payment_date) AS last_pay
+      FROM (SELECT hp.amount, hp.payment_date, hp.payment_date BETWEEN ${feeWindow(f, periods.current).from} AND ${feeWindow(f, periods.current).to} AS in_win,
+                   hp.enrollment_fee - COALESCE(hp.enrollment_discount, 0) AS prop,
+                   CASE WHEN hp.payment_date BETWEEN ${feeWindow(f, periods.current).from} AND ${feeWindow(f, periods.current).to}
+                        THEN row_number() OVER (PARTITION BY COALESCE(hp.enrollment_id::text, 'p' || hp.id::text),
+                                                hp.payment_date BETWEEN ${feeWindow(f, periods.current).from} AND ${feeWindow(f, periods.current).to} ORDER BY hp.id) END AS rn
+            FROM analytics.mv_user_lead ul JOIN analytics.v_payment_all hp ON hp.user_id = ul.user_id
+            WHERE ul.lead_id = pg.lead_id AND ${VALID_PAY(sql)} AND hp.payment_date >= pg.anchor) x) fp ON true
     JOIN LATERAL (
       SELECT max(t.lead_type) AS lead_type, max(t.priority) AS priority, max(t.class_group) AS class_group, max(t.city) AS city,
              max(t.best_ic_status) AS best_ic_status,
@@ -259,7 +276,7 @@ function leadQuery(sql: Sql, f: Filters, periods: { current: Period }, q: Record
              max(t.app_user_id)::int AS eps_id
       FROM analytics.mv_touch_flat t WHERE t.lead_id = pg.lead_id AND ${sel}
     ) x ON true
-    ORDER BY ${callSort ? sql`pg._k` : sql`pg.${sql(sortCol)}`} ${dir}, pg.lead_id`;
+    ORDER BY ${callSort || paySort ? sql`pg._k` : sql`pg.${sql(sortCol)}`} ${dir}, pg.lead_id`;
 }
 
 overviewLeads.get('/overview/leads', (c) =>
@@ -295,13 +312,15 @@ overviewLeads.get('/overview/leads/summary', (c) =>
     // on a 28k-lead selection (a per-lead stage_since() call, a merge join over every call record, a correlated min() per lead).
     const rows = await sql<{ dim: string; key: string | null; leads: number; revenue: number | null }[]>`
       WITH sel AS (
-        SELECT t.lead_id, max(t.app_user_id) AS app_user_id, max(t.revenue) AS revenue, count(*)::int AS touches_in_window,
+        SELECT t.lead_id, max(t.app_user_id) AS app_user_id, ${anchorAgg(sql, f)} AS anchor, count(*)::int AS touches_in_window,
                max(t.lead_stage) AS lead_stage, max(t.class_group) AS class_group, max(t.lead_source) AS lead_source, max(t.owner_name) AS owner,
                max(t.district) AS district, max(t.best_ic_status) AS ic_status, max(t.lm_reason) AS lm_reason,
                ${afterStage ? sql`analytics.stage_since(t.lead_id, max(t.lead_stage), max(t.lead_created_date)::timestamptz)` : sql`NULL::timestamptz`} AS since
         FROM analytics.mv_touch_flat t WHERE ${pick} GROUP BY t.lead_id HAVING ${having}
       )
-      SELECT '_total' AS dim, NULL AS key, count(*)::int AS leads, sum(revenue)::float8 AS revenue FROM sel
+      -- revenue = the payments on/after each lead's anchor (2026-12-08; was every payment of the lead, any date)
+      SELECT '_total' AS dim, NULL AS key, count(*)::int AS leads,
+             (SELECT sum(hp.amount) FROM sel s2 JOIN analytics.v_payment_all hp ON hp.user_id = s2.app_user_id WHERE ${VALID_PAY(sql)} AND hp.payment_date >= s2.anchor)::float8 AS revenue FROM sel
       UNION ALL
       SELECT '_touches' AS dim, NULL AS key, ${afterStage
         ? sql`(SELECT count(*) FROM analytics.mv_touch_flat t JOIN sel s ON t.lead_id = s.lead_id AND t.touch_at > s.since)::int`
@@ -320,7 +339,7 @@ overviewLeads.get('/overview/leads/summary', (c) =>
       FROM (SELECT s.since, min(t.touch_at) AS first_after FROM sel s JOIN analytics.mv_touch_flat t ON t.lead_id = s.lead_id AND t.touch_at > s.since GROUP BY s.lead_id, s.since) x` : sql``}
       UNION ALL
       SELECT '_payers' AS dim, NULL AS key, count(*)::int AS leads, NULL::float8 AS revenue FROM sel s
-      WHERE EXISTS (SELECT 1 FROM analytics.v_payment_all hp WHERE hp.user_id = s.app_user_id AND ${VALID_PAY(sql)} ${payWin})
+      WHERE EXISTS (SELECT 1 FROM analytics.v_payment_all hp WHERE hp.user_id = s.app_user_id AND ${VALID_PAY(sql)} AND hp.payment_date >= s.anchor ${payWin})
       UNION ALL
       -- lead-level splits: one row per lead in sel, so a plain count
       SELECT d.dim, d.key, count(*)::int AS leads, NULL::float8 AS revenue
@@ -340,11 +359,11 @@ overviewLeads.get('/overview/leads/summary', (c) =>
       FROM (
         SELECT s.lead_id, hp.amount, 'course' AS dim, COALESCE(hp.course_label, analytics.course_label(b.title, b.course_title, COALESCE(hp.enrollment_batch_id, hp.batch_id))) AS key
         FROM sel s JOIN analytics.v_payment_all hp ON hp.user_id = s.app_user_id LEFT JOIN app.core_batch b ON b.id = COALESCE(hp.enrollment_batch_id, hp.batch_id)
-        WHERE ${VALID_PAY(sql)} ${payWin}
+        WHERE ${VALID_PAY(sql)} AND hp.payment_date >= s.anchor ${payWin}
         UNION ALL
         SELECT s.lead_id, hp.amount, 'grade' AS dim, COALESCE(hp.grade_label, b.grade_title, 'No Grade On Batch') AS key
         FROM sel s JOIN analytics.v_payment_all hp ON hp.user_id = s.app_user_id LEFT JOIN app.core_batch b ON b.id = COALESCE(hp.enrollment_batch_id, hp.batch_id)
-        WHERE ${VALID_PAY(sql)} ${payWin}
+        WHERE ${VALID_PAY(sql)} AND hp.payment_date >= s.anchor ${payWin}
       ) p
       GROUP BY p.dim, p.key`;
     const total = rows.find((r) => r.dim === '_total');

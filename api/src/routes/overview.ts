@@ -3,7 +3,7 @@ import type { Sql } from 'postgres';
 import type { AppEnv } from '../env';
 import { handle, pct, timedAll } from '../http';
 import { LIST_KEYS, paymentPeriod, icCourseExpr, icCourseIn, boughtBases, classPaid, classPopulation, classMatchKeep, foundationCond, type Filters, type Frag, type Period } from '../filters';
-import { newLeadWhere, yetRows } from './new_leads';
+import { newLeadWhere, yetRows, andTouchMatch } from './new_leads';
 
 /**
  * GET /api/overview  - everything on the Tableau "Lead Touch - Overview" dashboard in one call.
@@ -226,9 +226,9 @@ overview.get('/overview', (c) =>
     // part of Total leads but of no touch-based card)
     const noTouch = f.basis === 'created'
       ? sql`NOT EXISTS (SELECT 1 FROM analytics.mv_touch_flat t WHERE t.lead_id = l.lead_id)`
-      : sql`NOT EXISTS (SELECT 1 FROM analytics.mv_touch_flat t WHERE t.lead_id = l.lead_id AND t.touch_date BETWEEN ${periods.current.from} AND ${periods.current.to})`;
+      : sql`NOT EXISTS (SELECT 1 FROM analytics.mv_touch_flat t WHERE t.lead_id = l.lead_id AND t.touch_date BETWEEN ${periods.current.from} AND ${periods.current.to}${andTouchMatch(sql, f)})`;
     // first valid payment of the lead's number: precomputed per phone (analytics.mv_phone_pay, sql/054), one index lookup per lead
-    const untouched = sql`SELECT l.lead_id, l.created_date, (SELECT pp.first_pay FROM analytics.mv_phone_pay pp WHERE pp.phone_key = l.phone_key) AS first_pay
+    const untouched = sql`SELECT l.lead_id, l.created_date, (SELECT min(pp.first_pay) FROM analytics.mv_lead_phone lp JOIN analytics.mv_phone_pay pp ON pp.phone_key = lp.phone_key WHERE lp.lead_id = l.lead_id) AS first_pay
                           FROM analytics.mv_lead_lite l WHERE ${newLeadWhere(sql, f, periods.current)} AND l.phone_valid
                             AND NOT EXISTS (SELECT 1 FROM analytics.mv_touch_flat t WHERE t.lead_id = l.lead_id)`;
     // never-touched conversions (alias u: lead_id, created_date, first_pay); purchased class: the class payment's date instead of first_pay
@@ -248,7 +248,7 @@ overview.get('/overview', (c) =>
     const untouchedDims = (skip?: string) => sql<{ dim: string; key: string; leads: number; converted: number; converted_first: number; ics: number }[]>`
       WITH u AS (
         SELECT l.lead_id, l.created_date, l.lead_stage, l.class_raw, l.lm_reason, l.lead_source,
-               CASE WHEN l.phone_valid THEN (SELECT pp.first_pay FROM analytics.mv_phone_pay pp WHERE pp.phone_key = l.phone_key) END AS first_pay
+               CASE WHEN l.phone_valid THEN (SELECT min(pp.first_pay) FROM analytics.mv_lead_phone lp JOIN analytics.mv_phone_pay pp ON pp.phone_key = lp.phone_key WHERE lp.lead_id = l.lead_id) END AS first_pay
         FROM analytics.mv_lead_lite l WHERE ${newLeadWhere(sql, f, periods.current, { skip })}
           AND ${noTouch}),
       c AS (SELECT u.*, ${uConvAny} AS conv, ${uAfter} AS conv_first FROM u)
@@ -443,7 +443,10 @@ overview.get('/overview', (c) =>
       // Proposed fee / fee received: valid payments (payment_method 0) dated inside the window, made by the app accounts of the leads in the
       // selection (own phone or alternative number). Proposed fee = fee - discount of the enrollments those payments belong to, each once.
       want('fees') ? sql<{ fee_payers: number; fee_payments: number; fee_received: number; proposed_fee: number; fee_enrollments: number; fee_enrollments_unknown: number }[]>`
-        WITH lk AS (SELECT DISTINCT t.lead_id FROM analytics.mv_touch_flat t WHERE ${w}),
+        -- anchor (2026-12-08): only payments on/after the lead's first touch in the selection (created basis: its creation day) count,
+        -- the same rule as conversion; a payment in the dates made before the lead was touched is not this selection's money
+        WITH lk AS (SELECT t.lead_id, ${f.basis === 'created' ? sql`max(t.lead_created_date)` : sql`min(t.touch_date)`} AS anchor
+                    FROM analytics.mv_touch_flat t WHERE ${w} GROUP BY t.lead_id),
         -- payments first: the valid payments dated inside the window (a few thousand) are kept when one of the paying account's numbers
         -- (mv_user_phone, own phone or alternative number) belongs to a lead of the selection. The former lead-first chain
         -- (leads -> numbers -> accounts -> payments) built a 30k-account set before reading a single payment: 4.4 s vs 2.2 s alone.
@@ -453,7 +456,7 @@ overview.get('/overview', (c) =>
           WHERE hp.payment_method = 0 AND hp.deleted = false AND hp.is_success = true AND hp.payment_success = true
             AND hp.payment_date BETWEEN ${feeWin.from} AND ${feeWin.to}
             -- (2026-12-02) account -> lead precomputed (analytics.mv_user_lead, sql/072): one lookup per payment instead of ~32k
-            AND EXISTS (SELECT 1 FROM analytics.mv_user_lead ul JOIN lk ON lk.lead_id = ul.lead_id WHERE ul.user_id = hp.user_id)),
+            AND EXISTS (SELECT 1 FROM analytics.mv_user_lead ul JOIN lk ON lk.lead_id = ul.lead_id WHERE ul.user_id = hp.user_id AND hp.payment_date >= lk.anchor)),
         enr AS (
           SELECT DISTINCT ON (COALESCE(enrollment_id::text, 'p' || id::text)) enrollment_id, enrollment_fee, enrollment_discount
           FROM pay ORDER BY COALESCE(enrollment_id::text, 'p' || id::text))
@@ -486,10 +489,13 @@ overview.get('/overview', (c) =>
           HAVING bool_or(${convFirst}) OR bool_or(${convBefore})
           UNION ALL
           SELECT u.lead_id, ${uAfter}, ${uBefore} FROM (${untouched}) u WHERE ${uAfter} OR ${uBefore}),
-        cm AS (SELECT c.after_touch, c.before_win, m.phone_key FROM c JOIN analytics.mv_lead_lite m ON m.lead_id = c.lead_id),
+        cm AS (SELECT c.after_touch, c.before_win, c.lead_id FROM c),
         -- the latest academic year of the number is precomputed per phone (analytics.mv_phone_pay.latest_ay, sql/054: the same DISTINCT ON
         -- over home_payment -> core_batch, built once per refresh instead of once per Overview)
-        a AS (SELECT cm.after_touch, cm.before_win, COALESCE(pp.latest_ay, '(no academic year)') AS ay FROM cm LEFT JOIN analytics.mv_phone_pay pp ON pp.phone_key = cm.phone_key)
+        -- either number of the lead (sql/077): the main number's year first, else the second number's
+        a AS (SELECT cm.after_touch, cm.before_win,
+                     COALESCE((SELECT pp.latest_ay FROM analytics.mv_lead_phone lp JOIN analytics.mv_phone_pay pp ON pp.phone_key = lp.phone_key
+                               WHERE lp.lead_id = cm.lead_id AND pp.latest_ay IS NOT NULL ORDER BY lp.is_alt LIMIT 1), '(no academic year)') AS ay FROM cm)
         SELECT 'after' AS kind, ay AS key, count(*)::int AS leads FROM a WHERE after_touch GROUP BY 2
         UNION ALL
         SELECT 'before', ay, count(*)::int FROM a WHERE before_win GROUP BY 2
@@ -544,8 +550,8 @@ overview.get('/overview', (c) =>
         converted: pp
           ? `Leads with a valid payment between ${pp.from} and ${pp.to}.`
           : 'Leads with a valid payment on or after one of their touches. Payments match on the phone number or the alternative number.',
-        proposed_fee: 'Proposed fee = course fee minus discount, for courses paid in the range. Each course counted once. It is the agreed price, so it is higher than the fee received while instalments are open.',
-        fee_received: 'Fee received = the payments made in the range, for the same leads.',
+        proposed_fee: 'Proposed fee = course fee minus discount, for courses paid in the range, on or after the touch. Each course counted once. It is the agreed price, so it is higher than the fee received while instalments are open.',
+        fee_received: 'Fee received = the payments made in the range, for the same leads, on or after the lead was touched (created, on the created basis).',
         tat: 'Days from one step to the next. Lead created → paid = creation day to first payment. Last touch → paid = last touch before the payment to the payment. Last touch → first activity = touch day to the first call Task after it. Median = half the leads were faster. Click a band to see the leads.',
         ic_course: 'Leads by the course they showed interest in (not what they bought). A lead with several courses appears under each. Purchased courses are on the Converted page.',
         new_leads: 'Leads created in the range, touched or not. With a touch = at least one touch on record.',

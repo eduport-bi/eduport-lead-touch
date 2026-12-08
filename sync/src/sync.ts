@@ -755,12 +755,36 @@ async function compactIfNeeded(): Promise<void> {
   console.log(`[compact] done: ${mb} MB -> ${after} MB`);
 }
 
+// ---------------------------------------------------------------- one-off: the lead's alternative number (2026-12-08, sql/077)
+// The field was added to LEAD_MASTER_FIELDS, so new and changed leads get it from the nightly increment; this fills the rows synced before.
+// Reads only the leads that HAVE a second number and updates only that column (a full reload would rewrite ~every lead row).
+// Runs only when named: SYNC_OBJECTS=alt_backfill (never part of a plain run).
+async function syncAltBackfill(s: SfSession): Promise<void> {
+  const t0 = Date.now(); let n = 0;
+  const q = 'SELECT Id, Alternative_Mobile_Number__c FROM Lead_Master__c WHERE Alternative_Mobile_Number__c != null';
+  let buf: { id: string; alt: string }[] = [];
+  const flush = async () => {
+    if (!buf.length) return;
+    await sql`UPDATE salesforce.lead_master__c m SET alternative_mobile_number__c = v.alt
+              FROM (SELECT * FROM jsonb_to_recordset(${sql.json(buf)}) AS x(id text, alt text)) v
+              WHERE m.id = v.id AND m.alternative_mobile_number__c IS DISTINCT FROM v.alt`;
+    n += buf.length; buf = [];
+  };
+  for await (const page of soql(s, q, false)) {
+    for (const rec of page) buf.push({ id: String(rec.Id), alt: String(rec.Alternative_Mobile_Number__c) });
+    if (buf.length >= BATCH) await flush();
+  }
+  await flush();
+  console.log(`[alt_backfill] done: ${n} leads with a second number read in ${((Date.now() - t0) / 1000).toFixed(1)}s`);
+}
+
 // ---------------------------------------------------------------- main
 async function main(): Promise<void> {
   // role-level statement_timeout (set for the web app's protection) must not cut the bulk load or the refresh
   await sql`SET statement_timeout = 0`;
   await sql`SET default_transaction_read_only = off`;
   if (process.env.ONLY_STEP === 'bde_events') { await syncBdeEvents(await login()); return; }   // one-off load of the BDE events, nothing else
+  if (ONLY.includes('alt_backfill')) { await syncAltBackfill(await login()); return; }   // one-off: nothing else, no refresh
   if (!REFRESH_ONLY) {
     const specs = OBJECTS.filter((o) => wanted(o.key ?? o.object) || (o.key && wanted(o.object)));
     if (specs.length) {
