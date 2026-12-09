@@ -2,7 +2,7 @@ import { Hono } from 'hono';
 import type { Sql } from 'postgres';
 import type { AppEnv, Role } from '../env';
 import { handle, intParam, maskEmail, maskName, maskPhone, pct, csvStream, timedAll, sortAnyColumn } from '../http';
-import { LIST_KEYS, parseFilters, resolvePeriods, sameClass, noStreamCovered, foundationCond, type Filters, type Frag, type Period } from '../filters';
+import { LIST_KEYS, icCourseIn, parseFilters, resolvePeriods, sameClass, noStreamCovered, foundationCond, type Filters, type Frag, type Period } from '../filters';
 import { shapeTat, tatBucket, type TatRow } from './overview';
 
 /**
@@ -104,11 +104,41 @@ function withGrade(f: Filters, q: Record<string, string>): Record<string, string
   return { ...q, grade: [...new Set([...own, ...picked])].join('|') };
 }
 
+/** lead-level filters for a payer's lead (alias l = analytics.mv_lead_lite) that mv_payer has no column for */
+const PAYER_LEAD_COLS = { district: 'district', city: 'city', priority: 'priority', lead_type: 'lead_type', lm_reason: 'lm_reason' } as const;
+function payerLeadConds(sql: Sql, f: Filters, skip?: string): Frag[] {
+  const c: Frag[] = [];
+  for (const [k, col] of Object.entries(PAYER_LEAD_COLS)) {
+    const vals = f[k as keyof typeof PAYER_LEAD_COLS]; if (!vals?.length || k === skip) continue;
+    const hasNull = vals.includes('(null)'); const real = vals.filter((v) => v !== '(null)'); const ref = sql`l.${sql(col)}`;
+    c.push(hasNull && real.length ? sql`(${ref} IN ${sql(real)} OR ${ref} IS NULL)` : hasNull ? sql`${ref} IS NULL` : sql`${ref} IN ${sql(real)}`);
+  }
+  const ics = (skip === 'ic_status' ? [] : f.ic_status ?? []).filter((v) => v !== '(null)');
+  if (ics.length) c.push(sql`l.lead_id IN (SELECT ic.lead_master__c FROM salesforce.interested_course__c ic WHERE NOT ic.isdeleted AND btrim(ic.status__c) IN ${sql(ics)})`);
+  const icc = (skip === 'ic_course' ? [] : f.ic_course ?? []).filter((v) => v !== '(null)');
+  if (icc.length) c.push(icCourseIn(sql, 'l', icc));
+  const cr = skip === 'call_reason' ? [] : f.call_reason ?? [];
+  if (cr.length) {
+    const real = cr.filter((v) => v !== '(no call)' && v !== '(no reason recorded)' && v !== '(null)');
+    const parts: Frag[] = [];
+    if (real.length) parts.push(sql`l.lead_id IN (SELECT x.lead_id FROM salesforce.lead_calls x WHERE x.last_reason IN ${sql(real)})`);
+    if (cr.includes('(no call)')) parts.push(sql`NOT EXISTS (SELECT 1 FROM salesforce.lead_calls x WHERE x.lead_id = l.lead_id)`);
+    if (cr.includes('(no reason recorded)') || cr.includes('(null)')) parts.push(sql`EXISTS (SELECT 1 FROM salesforce.lead_calls x WHERE x.lead_id = l.lead_id AND x.last_reason IS NULL)`);
+    if (parts.length) c.push(sql`(${parts.reduce((a, x) => sql`${a} OR ${x}`)})`);
+  }
+  if (f.paid) c.push(f.paid === 'paid' ? sql`l.is_paid_lead = true` : sql`l.is_paid_lead IS NOT TRUE`);
+  return c;
+}
+
 function payerWhere(sql: Sql, f: Filters, p: Period, q: Record<string, string>, skip?: string): Frag {
   const grades = skip === 'grade' ? [] : (q.grade ?? '').split('|').map((s) => s.trim()).filter(Boolean);
   const courses = skip === 'course' ? [] : (q.course ?? '').split('|').map((s) => s.trim()).filter(Boolean);
   const pm = payMethod(q);
   const c: Frag[] = [payWindow(sql, p, grades, courses, pm)];
+  // duplicates switch (2026-12-09, sql/079): a payer is shown under a lead that is not a duplicate (another lead on the account's numbers,
+  // else the duplicate's original); only a payer left on a duplicate (original not found in Salesforce) is hidden while the switch is off
+  // the switch never removes a payer: a payment is counted whatever its lead (totals stay equal to the payments); since sql/079 the
+  // payer's lead is the main lead, so a duplicate shows only when Salesforce has no original for it
   if (f.dups !== '1') c.push(sql`true`);
   if (f.foundation === '1') c.push(foundationCond(sql, sql`m.lead_id`));   // a payer with no Salesforce lead is never a Foundation lead
   for (const k of LIST_KEYS) {
@@ -123,6 +153,10 @@ function payerWhere(sql: Sql, f: Filters, p: Period, q: Record<string, string>, 
     else if (hasNull) c.push(sql`${ref} IS NULL`);
     else c.push(sql`${ref} IN ${sql(real)}`);
   }
+  // (2026-12-09) the lead-level filters the menu offers on this page but mv_payer does not carry: matched on the payer's Salesforce lead
+  // (m.lead_id; a payer with no lead drops out while one of them is on). Was: silently ignored.
+  const lc = payerLeadConds(sql, f, skip);
+  if (lc.length) c.push(sql`EXISTS (SELECT 1 FROM analytics.mv_lead_lite l WHERE l.lead_id = m.lead_id AND ${lc.reduce((a, x) => sql`${a} AND ${x}`)})`);
   // drill-down dimension
   if (q.dim && q.value !== undefined) {
     if (q.dim === 'grade') c.push(payWindow(sql, p, [q.value], [], pm));
@@ -151,10 +185,12 @@ function payerWhere(sql: Sql, f: Filters, p: Period, q: Record<string, string>, 
 }
 
 export interface PayerDim { key: string; users: number; touches: number; revenue: number; new_users: number; share_pct: number | null }
-async function byDim(sql: Sql, w: Frag, col: string, p: Period, limit = 2000): Promise<PayerDim[]> {
+// firstPay = the first-payment column of the payment switch (2026-12-09; was always first_payment_date, so with "First payment" picked the
+// column did not add up to the New users KPI)
+async function byDim(sql: Sql, w: Frag, col: string, p: Period, firstPay: Frag, limit = 2000): Promise<PayerDim[]> {
   const rows = await sql<Omit<PayerDim, 'share_pct'>[]>`
     SELECT COALESCE(m.${sql(col)}::text, '(null)') AS key, count(*)::int AS users, COALESCE(sum(m.touches_before_payment), 0)::int AS touches,
-           COALESCE(sum(m.revenue), 0)::float8 AS revenue, count(*) FILTER (WHERE m.first_payment_date BETWEEN ${p.from} AND ${p.to})::int AS new_users
+           COALESCE(sum(m.revenue), 0)::float8 AS revenue, count(*) FILTER (WHERE ${firstPay} BETWEEN ${p.from} AND ${p.to})::int AS new_users
     FROM analytics.mv_payer m WHERE ${w} GROUP BY 1 ORDER BY users DESC LIMIT ${limit}`;
   const tot = rows.reduce((s, r) => s + r.users, 0);
   return rows.map((r) => ({ ...r, share_pct: pct(r.users, tot) }));
@@ -237,8 +273,8 @@ converted.get('/converted', (c) =>
                count(DISTINCT COALESCE(hp.enrollment_id::text, 'p' || hp.id::text)) FILTER (WHERE hp.source = 'ujra')::int AS sales_ujra
         FROM analytics.v_payment_all hp LEFT JOIN app.core_batch b ON b.id = COALESCE(hp.enrollment_batch_id, hp.batch_id) WHERE ${V} AND ${R} AND hp.payment_date BETWEEN ${p.from} AND ${p.to}
           AND hp.user_id IN (SELECT m.user_id FROM analytics.mv_payer m WHERE ${w})`,
-      byDim(sql, wx('lead_stage'), 'lead_stage', p), byDim(sql, wx('touch_point'), 'last_touch_point', p), byDim(sql, wx('source'), 'last_touch_source', p), byDim(sql, wx('medium'), 'last_touch_medium', p),
-      byDim(sql, wx('campaign'), 'last_touch_campaign', p), byDim(sql, wx('staff'), 'last_touch_staff', p),
+      byDim(sql, wx('lead_stage'), 'lead_stage', p, firstPay), byDim(sql, wx('touch_point'), 'last_touch_point', p, firstPay), byDim(sql, wx('source'), 'last_touch_source', p, firstPay), byDim(sql, wx('medium'), 'last_touch_medium', p, firstPay),
+      byDim(sql, wx('campaign'), 'last_touch_campaign', p, firstPay), byDim(sql, wx('staff'), 'last_touch_staff', p, firstPay),
       sql<PayerDim[]>`
         SELECT COALESCE(hp.course_label, analytics.course_label(b.title, b.course_title, COALESCE(hp.enrollment_batch_id, hp.batch_id))) AS key, count(DISTINCT hp.user_id)::int AS users, count(*)::int AS touches,
                COALESCE(sum(hp.amount), 0)::float8 AS revenue, 0::int AS new_users, NULL::float8 AS share_pct

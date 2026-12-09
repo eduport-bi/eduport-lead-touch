@@ -28,6 +28,9 @@ const VALID_ANY = (sql: Sql) => sql`hp.deleted = false AND hp.is_success = true 
  * WHERE for analytics.v_lead_lite (or v_lead_conv) AS l: leads created inside the window, honouring the filter bar.
  * Lead filters apply to the lead itself; touch filters keep leads with at least one matching touch (any date).
  */
+/** AND payment_date inside the payment-date window when it is on (alias hp) */
+export const payWinOf = (sql: Sql, f?: Filters): Frag => { const w = f ? paymentPeriod(f) : null; return w ? sql`AND hp.payment_date BETWEEN ${w.from} AND ${w.to}` : sql``; };
+
 export function newLeadWhere(sql: Sql, f: Filters, p: Period | null, opts: { validPay?: boolean; scope?: string; skip?: string } = {}): Frag {
   // IST calendar days expressed as a range on the raw timestamp, so the creation-date index is used; p = null: no date window (Lead explorer)
   // scope 'union' (Total leads on the lead-created basis): created in the window OR touched in the window
@@ -170,7 +173,10 @@ function dimCond(sql: Sql, q: Record<string, string>, f?: Filters, p?: Period | 
     // the never-touched part of the Overview's Total converted (value 'after') / Converted before the window ('before'): no touch on record and
     // the first valid payment (dashboard rule) on/after the lead's creation day and not before the window start / before the window start
     const fp = sql`(SELECT min(pp.first_pay) FROM analytics.mv_lead_phone lp JOIN analytics.mv_phone_pay pp ON pp.phone_key = lp.phone_key WHERE lp.lead_id = l.lead_id)`;   // per phone (sql/054), either number of the lead (sql/077)
-    const noTouch = sql`l.phone_valid AND NOT EXISTS (SELECT 1 FROM analytics.mv_touch_flat t WHERE t.lead_id = l.lead_id)`;
+    // (2026-12-09) "no touch" follows the basis like the tile (overview.ts untouchedParts): touch-date basis = no matching touch IN the dates
+    const noTouch = f && p && f.basis !== 'created'
+      ? sql`l.phone_valid AND NOT EXISTS (SELECT 1 FROM analytics.mv_touch_flat t WHERE t.lead_id = l.lead_id AND t.touch_date BETWEEN ${p.from} AND ${p.to}${andTouchMatch(sql, f)})`
+      : sql`l.phone_valid AND NOT EXISTS (SELECT 1 FROM analytics.mv_touch_flat t WHERE t.lead_id = l.lead_id)`;
     const pp = f ? paymentPeriod(f) : null; const winFrom = pp?.from ?? p?.from ?? '1900-01-01';
     // purchased class: the date of the payment for the picked class (same rule as the Overview tiles)
     const bb = f ? boughtBases(f) : null;
@@ -213,7 +219,7 @@ function dimCond(sql: Sql, q: Record<string, string>, f?: Filters, p?: Period | 
   if (dim === 'course' || dim === 'grade') {
     const keyExpr = dim === 'course' ? sql`COALESCE(hp.course_label, analytics.course_label(b.title, b.course_title, COALESCE(hp.enrollment_batch_id, hp.batch_id)))` : sql`COALESCE(hp.grade_label, b.grade_title, 'No Grade On Batch')`;
     return sql`EXISTS (SELECT 1 FROM analytics.mv_user_lead ul JOIN analytics.v_payment_all hp ON hp.user_id = ul.user_id LEFT JOIN app.core_batch b ON b.id = COALESCE(hp.enrollment_batch_id, hp.batch_id)
-                       WHERE ul.lead_id = l.lead_id AND ${VALID_ANY(sql)} AND hp.payment_date >= ${leadAnchor(sql, f!, p, q)} AND ${keyExpr} = ${value})`;
+                       WHERE ul.lead_id = l.lead_id AND ${VALID_ANY(sql)} AND hp.payment_date >= ${leadAnchor(sql, f!, p, q)} ${payWinOf(sql, f)} AND ${keyExpr} = ${value})`;   // + payment window (2026-12-09), as the split row
   }
   const leadCol: Record<string, string> = { lead_stage: 'lead_stage', class_group: 'class_group', lead_source: 'lead_source', owner: 'owner_name', district: 'district', lm_reason: 'lm_reason', class_raw: 'class_raw', city: 'city' };
   if (leadCol[dim]) {
@@ -277,8 +283,8 @@ function leadQuery(sql: Sql, f: Filters, p: Period, q: Record<string, string>, p
                string_agg(DISTINCT COALESCE(b.title, 'batch ' || hp.batch_id::text), ' | ') AS courses
         FROM analytics.mv_user_lead ul JOIN analytics.v_payment_all hp ON hp.user_id = ul.user_id
         LEFT JOIN app.core_batch b ON b.id = hp.batch_id
-        WHERE ul.lead_id = ${sql.unsafe(ref)}.lead_id AND ${VALID_ANY(sql)} AND hp.payment_date >= ${sql.unsafe(ref)}.anchor
-        HAVING count(*) > 0) pm ON true`;
+        WHERE ul.lead_id = ${sql.unsafe(ref)}.lead_id AND ${VALID_ANY(sql)} AND hp.payment_date >= ${sql.unsafe(ref)}.anchor ${payWinOf(sql, f)}
+        HAVING count(*) > 0) pm ON true`;   // + payment window (2026-12-09): the list's money columns = the summary's Payers / Revenue
   // touches (all dates) + the latest payer account on the phone
   const enrich = (src: Frag) => sql`
     SELECT s.*, ta.n_touches_all, ta.first_touch_any, ta.last_touch_any, ta.touch_points, ta.eps_id,
@@ -386,7 +392,8 @@ newLeads.get('/overview/new_leads/summary', (c) =>
       GROUP BY d.dim, d.key
       UNION ALL
       SELECT d.dim, d.key, count(DISTINCT pay.lead_id)::int, sum(hp.amount)::float8
-      FROM pay JOIN analytics.v_payment_all hp ON hp.user_id = pay.user_id LEFT JOIN app.core_batch b ON b.id = COALESCE(hp.enrollment_batch_id, hp.batch_id)
+      -- every app account of the lead (2026-12-09; was min(user_id) only, so the splits fell short of Payers / Revenue)
+      FROM pay JOIN analytics.mv_user_lead ul ON ul.lead_id = pay.lead_id JOIN analytics.v_payment_all hp ON hp.user_id = ul.user_id LEFT JOIN app.core_batch b ON b.id = COALESCE(hp.enrollment_batch_id, hp.batch_id)
       CROSS JOIN LATERAL (VALUES ('course', COALESCE(hp.course_label, analytics.course_label(b.title, b.course_title, COALESCE(hp.enrollment_batch_id, hp.batch_id)))), ('grade', COALESCE(hp.grade_label, b.grade_title, 'No Grade On Batch'))) AS d(dim, key)
       WHERE ${VALID_ANY(sql)} AND hp.payment_date >= pay.anchor ${payWin}
       GROUP BY d.dim, d.key`;

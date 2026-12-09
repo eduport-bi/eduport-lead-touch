@@ -156,8 +156,9 @@ async function byDim(sql: Sql, w: Frag, col: string, conv: Frag, convFirst: Frag
   const keepFirst = keep.length ? sql`(COALESCE(t.${sql(col)}::text, '(null)') IN ${sql(keep)}) DESC,` : sql``;
   const rows = await sql<DimRow[]>`
     SELECT COALESCE(t.${sql(col)}::text, '(null)') AS key, count(*)::int AS touches, count(DISTINCT t.lead_id)::int AS leads,
-           count(DISTINCT t.lead_id) FILTER (WHERE ${conv})::int AS converted,
-           count(DISTINCT t.lead_id) FILTER (WHERE ${convFirst})::int AS converted_first
+           -- (2026-12-09) the 5-day App rule here too, as in byDims: a card filtered on its own dim (e.g. Touch point = Eduport App) skipped it
+           count(DISTINCT t.lead_id) FILTER (WHERE ${conv} AND NOT ${appQuickTouch(sql)})::int AS converted,
+           count(DISTINCT t.lead_id) FILTER (WHERE ${convFirst} AND NOT ${appQuickTouch(sql)})::int AS converted_first
     FROM analytics.mv_touch_flat t WHERE ${w} GROUP BY 1 ORDER BY ${keepFirst} touches DESC LIMIT ${limit + keep.length}`;
   return rows.map((r) => ({ ...r, conv_rate: pct(r.converted, r.leads) }));
 }
@@ -199,6 +200,31 @@ async function byDims(sql: Sql, w: Frag, cols: CardDim[], conv: Frag, convFirst:
   return out;
 }
 
+/**
+ * Never-touched leads of the selection (alias l = analytics.mv_lead_lite for noTouch / firstPay; alias u for uAfter / uConvAny with u.lead_id,
+ * u.created_date, u.first_pay). One rule for the Overview tiles AND the lists they open (overview_leads.ts), 2026-12-09: the lists of Total
+ * converted and the two stage tiles showed only the touched leads, so the list was shorter than the tile.
+ */
+export function untouchedParts(sql: Sql, f: Filters, cur: Period) {
+  const pp = paymentPeriod(f);
+  const winFrom = (pp ?? cur).from;
+  // "no touch" follows the basis: lead-created basis = no touch at all (all touches of those leads count); touch-date basis = no touch dated
+  // inside the window (Total leads there = created in the window OR touched in it, so a lead created in it with touches only outside it is
+  // part of Total leads but of no touch-based card)
+  const noTouch = f.basis === 'created'
+    ? sql`NOT EXISTS (SELECT 1 FROM analytics.mv_touch_flat t WHERE t.lead_id = l.lead_id)`
+    : sql`NOT EXISTS (SELECT 1 FROM analytics.mv_touch_flat t WHERE t.lead_id = l.lead_id AND t.touch_date BETWEEN ${cur.from} AND ${cur.to}${andTouchMatch(sql, f)})`;
+  // first valid payment of the lead's number: precomputed per phone (analytics.mv_phone_pay, sql/054), one index lookup per lead
+  const firstPay = sql`CASE WHEN l.phone_valid THEN (SELECT min(pp.first_pay) FROM analytics.mv_lead_phone lp JOIN analytics.mv_phone_pay pp ON pp.phone_key = lp.phone_key WHERE lp.lead_id = l.lead_id) END`;
+  // never-touched conversions; purchased class: the class payment's date instead of first_pay
+  const bb = boughtBases(f);
+  const ppWin = pp ? sql`AND cp.payment_date BETWEEN ${pp.from} AND ${pp.to}` : sql``;
+  const uAfter = bb ? classPaid(sql, sql`u.lead_id`, bb, sql`cp.payment_date >= u.created_date AND cp.payment_date >= ${winFrom} ${ppWin}`)
+    : pp ? sql`(u.first_pay >= u.created_date AND u.first_pay BETWEEN ${pp.from} AND ${pp.to})` : sql`(u.first_pay >= u.created_date AND u.first_pay >= ${winFrom})`;
+  const uConvAny = bb ? classPaid(sql, sql`u.lead_id`, bb, sql`cp.payment_date >= u.created_date`) : sql`(u.first_pay >= u.created_date)`;
+  return { noTouch, firstPay, uAfter, uConvAny };
+}
+
 overview.get('/overview', (c) =>
   handle(c, async ({ sql, f, periods, q }) => {
     const w = flatWhere(sql, f, periods.current);
@@ -224,21 +250,18 @@ overview.get('/overview', (c) =>
     // "no touch" follows the basis: lead-created basis = no touch at all (all touches of those leads count); touch-date basis = no touch dated
     // inside the window (Total leads there = created in the window OR touched in it, so a lead created in it with touches only outside it is
     // part of Total leads but of no touch-based card)
-    const noTouch = f.basis === 'created'
-      ? sql`NOT EXISTS (SELECT 1 FROM analytics.mv_touch_flat t WHERE t.lead_id = l.lead_id)`
-      : sql`NOT EXISTS (SELECT 1 FROM analytics.mv_touch_flat t WHERE t.lead_id = l.lead_id AND t.touch_date BETWEEN ${periods.current.from} AND ${periods.current.to}${andTouchMatch(sql, f)})`;
+    const { noTouch, firstPay, uAfter, uConvAny } = untouchedParts(sql, f, periods.current);
     // first valid payment of the lead's number: precomputed per phone (analytics.mv_phone_pay, sql/054), one index lookup per lead
-    const untouched = sql`SELECT l.lead_id, l.created_date, (SELECT min(pp.first_pay) FROM analytics.mv_lead_phone lp JOIN analytics.mv_phone_pay pp ON pp.phone_key = lp.phone_key WHERE lp.lead_id = l.lead_id) AS first_pay
+    const untouched = sql`SELECT l.lead_id, l.created_date, ${firstPay} AS first_pay
                           FROM analytics.mv_lead_lite l WHERE ${newLeadWhere(sql, f, periods.current)} AND l.phone_valid
-                            AND NOT EXISTS (SELECT 1 FROM analytics.mv_touch_flat t WHERE t.lead_id = l.lead_id)`;
+                            -- (2026-12-09) the same "no touch" as the lead-level cards: on the touch basis, no matching touch IN the dates. Was "no touch
+                            -- ever", so a lead created in the dates whose touches all fell outside them was in Total leads and the lead-level cards'
+                            -- converted, but in neither part of Total converted
+                            AND ${noTouch}`;
     // never-touched conversions (alias u: lead_id, created_date, first_pay); purchased class: the class payment's date instead of first_pay
     const bb = boughtBases(f);
-    const ppWin = pp ? sql`AND cp.payment_date BETWEEN ${pp.from} AND ${pp.to}` : sql``;
-    const uAfter = bb ? classPaid(sql, sql`u.lead_id`, bb, sql`cp.payment_date >= u.created_date AND cp.payment_date >= ${winFrom} ${ppWin}`)
-      : pp ? sql`(u.first_pay >= u.created_date AND u.first_pay BETWEEN ${pp.from} AND ${pp.to})` : sql`(u.first_pay >= u.created_date AND u.first_pay >= ${winFrom})`;
     // never-touched leads have no last touch, so none of them is "converted before the last touch" (2026-11-27)
     const uBefore = sql`false`;
-    const uConvAny = bb ? classPaid(sql, sql`u.lead_id`, bb, sql`cp.payment_date >= u.created_date`) : sql`(u.first_pay >= u.created_date)`;
     // The lead-level cards (LM stage, IC status, class, LM reason, last call reason, interested course) and the two stage tiles count the
     // never-touched leads of the selection as well, so they add up to Total leads (user rule 2026-11-04). One statement over that lead set
     // answers every card; a card whose own dim is filtered gets its own statement without that filter (like the touch cards). The touch-level
@@ -248,7 +271,7 @@ overview.get('/overview', (c) =>
     const untouchedDims = (skip?: string) => sql<{ dim: string; key: string; leads: number; converted: number; converted_first: number; ics: number }[]>`
       WITH u AS (
         SELECT l.lead_id, l.created_date, l.lead_stage, l.class_raw, l.lm_reason, l.lead_source,
-               CASE WHEN l.phone_valid THEN (SELECT min(pp.first_pay) FROM analytics.mv_lead_phone lp JOIN analytics.mv_phone_pay pp ON pp.phone_key = lp.phone_key WHERE lp.lead_id = l.lead_id) END AS first_pay
+               ${firstPay} AS first_pay
         FROM analytics.mv_lead_lite l WHERE ${newLeadWhere(sql, f, periods.current, { skip })}
           AND ${noTouch}),
       c AS (SELECT u.*, ${uConvAny} AS conv, ${uAfter} AS conv_first FROM u)
@@ -372,7 +395,7 @@ overview.get('/overview', (c) =>
         GROUP BY 1 ORDER BY leads DESC` : none(),
       want('touch_point') ? card('touch_point') : none(), want('lead_source') ? card('lead_source') : none(), want('class_raw') ? card('class_raw') : none(), want('call_reason') ? sql<DimRow[]>`
         SELECT CASE WHEN c.lead_id IS NULL THEN '(no call)' WHEN c.last_reason IS NULL THEN '(no reason recorded)' ELSE c.last_reason END AS key, count(*)::int AS touches, count(DISTINCT t.lead_id)::int AS leads,
-               count(DISTINCT t.lead_id) FILTER (WHERE ${conv})::int AS converted, count(DISTINCT t.lead_id) FILTER (WHERE ${convFirst})::int AS converted_first
+               count(DISTINCT t.lead_id) FILTER (WHERE ${conv} AND NOT ${appQuickTouch(sql)})::int AS converted, count(DISTINCT t.lead_id) FILTER (WHERE ${convFirst} AND NOT ${appQuickTouch(sql)})::int AS converted_first
         FROM analytics.mv_touch_flat t LEFT JOIN salesforce.lead_calls c ON c.lead_id = t.lead_id
         WHERE ${wx('call_reason')} GROUP BY 1 ORDER BY leads DESC LIMIT 500` : none(),
       want('medium') ? ftCard('medium') : none(), want('campaign') ? ftCard('campaign') : none(), want('staff') ? ftCard('staff') : none(),
@@ -445,8 +468,12 @@ overview.get('/overview', (c) =>
       want('fees') ? sql<{ fee_payers: number; fee_payments: number; fee_received: number; proposed_fee: number; fee_enrollments: number; fee_enrollments_unknown: number }[]>`
         -- anchor (2026-12-08): only payments on/after the lead's first touch in the selection (created basis: its creation day) count,
         -- the same rule as conversion; a payment in the dates made before the lead was touched is not this selection's money
+        -- (2026-12-09) plus the never-touched leads of the selection (the "no touch" part of Total converted), anchored on their creation
+        -- day: their payments were left out of both tiles while the leads counted as converted
         WITH lk AS (SELECT t.lead_id, ${f.basis === 'created' ? sql`max(t.lead_created_date)` : sql`min(t.touch_date)`} AS anchor
-                    FROM analytics.mv_touch_flat t WHERE ${w} GROUP BY t.lead_id),
+                    FROM analytics.mv_touch_flat t WHERE ${w} GROUP BY t.lead_id
+                    UNION ALL
+                    SELECT u.lead_id, u.created_date FROM (${untouched}) u),
         -- payments first: the valid payments dated inside the window (a few thousand) are kept when one of the paying account's numbers
         -- (mv_user_phone, own phone or alternative number) belongs to a lead of the selection. The former lead-first chain
         -- (leads -> numbers -> accounts -> payments) built a 30k-account set before reading a single payment: 4.4 s vs 2.2 s alone.

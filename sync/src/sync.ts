@@ -625,12 +625,21 @@ async function syncFrom(urlEnv: string, tables: AppTableSpec[], label: string): 
  */
 async function syncMissingLeads(s: SfSession): Promise<void> {
   const spec = OBJECTS.find((o) => o.object === 'Lead_Master__c' && !o.key)!;
+  // (2026-12-09) also the ORIGINAL lead of a held duplicate (Parent_Lead_Master__c): the Converted page shows a payer under the original
+  // when the account's lead is a duplicate, and originals created before the lead window were never copied. Up to three rounds, for
+  // a duplicate of a duplicate.
+  let n = 0; let asked = 0;
+  for (let round = 0; round < 3; round++) {
   const missing = (await sql<{ id: string }[]>`
     SELECT DISTINCT t.lead_master__c AS id FROM salesforce.lead_touch__c t
     WHERE NOT t.isdeleted AND t.lead_master__c IS NOT NULL
-      AND NOT EXISTS (SELECT 1 FROM salesforce.lead_master__c l WHERE l.id = t.lead_master__c)`).map((r) => r.id);
-  if (!missing.length) { console.log('[late leads] none missing'); return; }
-  let n = 0;
+      AND NOT EXISTS (SELECT 1 FROM salesforce.lead_master__c l WHERE l.id = t.lead_master__c)
+    UNION
+    SELECT DISTINCT d.parent_lead_master__c FROM salesforce.lead_master__c d
+    WHERE d.is_duplicate__c AND d.parent_lead_master__c IS NOT NULL AND NOT d.isdeleted
+      AND NOT EXISTS (SELECT 1 FROM salesforce.lead_master__c l WHERE l.id = d.parent_lead_master__c)`).map((r) => r.id);
+  if (!missing.length) break;
+  asked += missing.length; const before = n;
   for (let i = 0; i < missing.length; i += 200) {
     const ids = missing.slice(i, i + 200).map((x) => `'${x.replace(/'/g, '')}'`).join(',');
     for await (const page of soql(s, `SELECT ${spec.fields.join(', ')} FROM Lead_Master__c WHERE Id IN (${ids})`, true)) {
@@ -638,7 +647,9 @@ async function syncMissingLeads(s: SfSession): Promise<void> {
       if (rows.length) { await upsert(`salesforce.${spec.table}`, rows); n += rows.length; }
     }
   }
-  console.log(`[late leads] ${missing.length} leads referenced by touches were missing; fetched ${n}`);
+  if (n === before) break;   // none of them exists in Salesforce any more: asking again would not change anything
+  }
+  console.log(asked ? `[late leads] ${asked} leads referenced by touches or as the original of a duplicate were missing; fetched ${n}` : '[late leads] none missing');
 }
 
 // ---------------------------------------------------------------- keep the replica minimal
@@ -650,7 +661,9 @@ async function cleanup(): Promise<void> {
   await sql`SET LOCAL statement_timeout = 0`;
   const r1 = await sql`DELETE FROM salesforce.lead_master__c l WHERE l.isdeleted OR l.is_deleted__c
     OR (l.createddate < ${leadSince}::date AND COALESCE(l.is_converted__c, false) = false AND COALESCE(l.lead_stage__c, '') <> 'Converted'
-        AND NOT EXISTS (SELECT 1 FROM salesforce.lead_touch__c t WHERE t.lead_master__c = l.id AND NOT t.isdeleted))`;
+        AND NOT EXISTS (SELECT 1 FROM salesforce.lead_touch__c t WHERE t.lead_master__c = l.id AND NOT t.isdeleted)
+        -- (2026-12-09) the original of a held duplicate stays (Converted page: payer shown under the original lead); one hashed scan
+        AND l.id NOT IN (SELECT d.parent_lead_master__c FROM salesforce.lead_master__c d WHERE d.parent_lead_master__c IS NOT NULL AND NOT d.isdeleted))`;
   // Interested Courses, stage rows and call summaries are KEPT when their lead is not held (yet) (2026-11-25). Until then they were deleted
   // as orphans, and because every increment reads only records changed since its watermark, they never came back when the lead entered
   // the dashboard later (an old lead's first touch, a merge moving touches onto it): 3,666 courses of 3,650 held leads were missing

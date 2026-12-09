@@ -257,7 +257,9 @@ async function runCalls(sql: Sql, f: Filters, periods: Periods, q: Record<string
                -- precomputed nightly (analytics.mv_app_touch_called, sql/065): the same test, once per touch instead of per view
                (t.touch_point = 'Eduport App' AND p.phone_key IS NOT NULL AND EXISTS (SELECT 1 FROM analytics.mv_app_touch_called a WHERE a.touch_id = t.touch_id)) AS called_before
         FROM analytics.mv_touch_flat t JOIN ${ftSrc} p ON p.lead_id = t.lead_id
-        WHERE t.touch_at <= p.credit_at),
+        -- (2026-12-09) with touch filters on (campaign, touch point, medium ...), only a matching touch can take the credit: a lead counted
+        -- for campaign X showed under another campaign when a later, non-matching touch came before its last call
+        WHERE t.touch_at <= p.credit_at${andTouchMatch(sql, f)}),
       ft AS MATERIALIZED (
         SELECT p.lead_id, k.touch_point, k.medium, k.campaign,
                NULL::text AS fallback   -- no touch left: (no touch), whichever rule removed it (user, 2026-11-30)
