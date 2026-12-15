@@ -124,17 +124,21 @@ async function runCalls(sql: Sql, f: Filters, periods: Periods, q: Record<string
     // (analytics.mv_phone_latest_lead, sql/067, 2026-12-02); with any filter the latest lead AMONG THE FILTERED ones is still found live
     const plainLeads = f.dups !== '1' && !f.paid && !f.repeat && f.class_match !== '1' && f.foundation !== '1' && !f.converted && !f.pre_existing && !f.paid_touch
       && LIST_KEYS.every((k) => !(f[k] as string[] | undefined)?.length);
-    const fcSql = sql`SELECT c.number_last10 AS phone_key, min(c.started_at) AS first_call FROM callyzer.calls c
-              WHERE c.started_at >= ${fromTs} AND c.started_at < ${toTs} AND c.is_sales GROUP BY 1`;
-    const leadSet = callBasis && plainLeads
+    // (2026-12-15, sql/081) the Call basis reads the Sales calls in date order (analytics.mv_sales_call: callyzer.calls is kept in number
+    // order, so a date range read pages all over it). With no lead filter, each row already carries its number's latest lead and that
+    // lead's first payment, so the 914k-row lead lookup and the per-lead payment lookups are gone.
+    const plainCall = callBasis && plainLeads;
+    const leadSet = plainCall
       ? sql`
-        SELECT l.lead_id, l.phone_key, l.lead_source, l.class_raw, l.class_group, l.owner_id, l.owner_name, l.lead_stage, fc.first_call AS came_in
-        FROM (${fcSql}) fc JOIN analytics.mv_phone_latest_lead l ON l.phone_key = fc.phone_key`
+        SELECT s.lead_id, s.phone_key, s.lead_source, s.class_raw, s.class_group, s.owner_id, s.owner_name, s.lead_stage, min(s.started_at) AS came_in, s.first_pay AS first_pay0
+        FROM analytics.mv_sales_call s
+        WHERE s.started_at >= ${fromTs} AND s.started_at < ${toTs} AND s.lead_id IS NOT NULL
+        GROUP BY s.phone_key, s.lead_id, s.lead_source, s.class_raw, s.class_group, s.owner_id, s.owner_name, s.lead_stage, s.first_pay`
       : callBasis
       ? sql`
         SELECT DISTINCT ON (l.phone_key) l.lead_id, l.phone_key, l.lead_source, l.class_raw, l.class_group, l.owner_id, l.owner_name, l.lead_stage, fc.first_call AS came_in
-        FROM (SELECT c.number_last10 AS phone_key, min(c.started_at) AS first_call FROM callyzer.calls c
-              WHERE c.started_at >= ${fromTs} AND c.started_at < ${toTs} AND c.is_sales GROUP BY 1) fc
+        FROM (SELECT s.phone_key, min(s.started_at) AS first_call FROM analytics.mv_sales_call s
+              WHERE s.started_at >= ${fromTs} AND s.started_at < ${toTs} GROUP BY 1) fc
         JOIN analytics.mv_lead_lite l ON l.phone_key = fc.phone_key AND l.phone_valid
         WHERE ${newLeadWhereDated(sql, f, p)}
         ORDER BY l.phone_key, l.created_at DESC, l.lead_id DESC`
@@ -147,7 +151,8 @@ async function runCalls(sql: Sql, f: Filters, periods: Periods, q: Record<string
         ${touch ? sql`LEFT JOIN (SELECT t.lead_id, min(t.touch_at) AS first_touch FROM analytics.mv_touch_flat t WHERE t.touch_date BETWEEN ${p.from} AND ${p.to}${andTouchMatch(sql, f)} GROUP BY 1) ft ON ft.lead_id = l.lead_id` : sql``}
         WHERE ${newLeadWhere(sql, f, p, touch ? { scope: 'union' } : {})}`;
     // the Sales calls that count for a lead
-    const callCond = sql`c.is_sales
+    // (sql/081) Call basis: mv_sales_call holds only Sales calls; Lead basis: callyzer.calls by number (its stored order)
+    const callCond = sql`${callBasis ? sql`true` : sql`c.is_sales`}
       ${callBasis ? sql`AND c.started_at >= ${fromTs} AND c.started_at < ${toTs}` : sql`AND c.started_at >= l.came_in`}
       ${ctype ? sql`AND c.call_type = ${ctype}` : sql``}
       ${minTalk ? sql`AND c.duration_sec >= ${minTalk}` : sql``}`;
@@ -256,7 +261,10 @@ async function runCalls(sql: Sql, f: Filters, periods: Periods, q: Record<string
         SELECT t.lead_id, t.touch_point, t.medium, t.campaign, t.touch_at, t.touch_id,
                -- precomputed nightly (analytics.mv_app_touch_called, sql/065): the same test, once per touch instead of per view
                (t.touch_point = 'Eduport App' AND p.phone_key IS NOT NULL AND EXISTS (SELECT 1 FROM analytics.mv_app_touch_called a WHERE a.touch_id = t.touch_id)) AS called_before
-        FROM analytics.mv_touch_flat t JOIN ${ftSrc} p ON p.lead_id = t.lead_id
+        -- (2026-12-15) a page pick on a touch runs this over EVERY lead of the page (p0): the join must stay one hash join over the touches.
+        -- With the smaller lead estimate of sql/081 the planner read all 837k touches in lead order instead (22 s of random reads, was 2 s);
+        -- the expression on t keeps it off that path. Same rows.
+        FROM analytics.mv_touch_flat t JOIN ${ftSrc} p ON p.lead_id = ${focusFt ? sql`(t.lead_id || '')` : sql`t.lead_id`}
         -- (2026-12-09) with touch filters on (campaign, touch point, medium ...), only a matching touch can take the credit: a lead counted
         -- for campaign X showed under another campaign when a later, non-matching touch came before its last call
         WHERE t.touch_at <= p.credit_at${andTouchMatch(sql, f)}),
@@ -282,10 +290,16 @@ async function runCalls(sql: Sql, f: Filters, periods: Periods, q: Record<string
     const mainQ = sql<Record<string, unknown>[]>`
       -- (2026-12-02) the lead's first payment rides on the lead step: a separate pa CTE joined back twice made the planner expect 20 million
       -- leads (130k in fact) and pick disk-heavy sorts for every card
-      WITH l AS MATERIALIZED (SELECT l0.*, (SELECT min(pp.first_pay) FROM analytics.mv_lead_phone lp JOIN analytics.mv_phone_pay pp ON pp.phone_key = lp.phone_key WHERE lp.lead_id = l0.lead_id ${payCond}) AS first_pay FROM (${leadSet}) l0),
+      -- (2026-12-15, sql/081) no payment-date window: the first payment comes from the nightly lookup (mv_lead_first_pay, or the row of
+      -- mv_sales_call with no lead filter), the same min over the lead's numbers; with a window it is still looked up lead by lead
+      WITH l AS MATERIALIZED (
+        SELECT l0.lead_id, l0.phone_key, l0.lead_source, l0.class_raw, l0.class_group, l0.owner_id, l0.owner_name, l0.lead_stage, l0.came_in,
+               ${pp ? sql`(SELECT min(pp.first_pay) FROM analytics.mv_lead_phone lp JOIN analytics.mv_phone_pay pp ON pp.phone_key = lp.phone_key WHERE lp.lead_id = l0.lead_id ${payCond})`
+                 : plainCall ? sql`l0.first_pay0` : sql`fp.first_pay`} AS first_pay
+        FROM (${leadSet}) l0 ${!pp && !plainCall ? sql`LEFT JOIN analytics.mv_lead_first_pay fp ON fp.lead_id = l0.lead_id` : sql``}),
       c AS MATERIALIZED (
         SELECT l.lead_id, l.phone_key, l.came_in, l.first_pay, c.call_id, c.started_at, c.duration_sec, c.call_type, c.is_connected, c.employee_code
-        FROM l JOIN callyzer.calls c ON c.number_last10 = l.phone_key AND ${callCond}
+        FROM l JOIN ${callBasis ? sql`analytics.mv_sales_call c ON c.phone_key = l.phone_key` : sql`callyzer.calls c ON c.number_last10 = l.phone_key`} AND ${callCond}
         WHERE l.phone_key IS NOT NULL),
       -- (2026-12-02) each lead's first connected call; its place among the lead's calls is counted below (was a row_number over every call: a
       -- sort of ~410k calls, ~4 s)

@@ -739,7 +739,8 @@ async function refreshViews(): Promise<void> {
     // staff) one lead's calls sat on many pages and a cold view took ~25 s instead of ~4 s
     // + the BDE checks and BDE call log by date (2026-12-15): the Calls page's BDE activity check reads one date range of each. The checks
     //   table was in random date order (correlation 0.00): 1-14 Dec took 34 s of random reads, ~500 MB per view. Runs after the side-copy swap.
-    for (const [view, index] of [['analytics.mv_touch_flat', 'mv_touch_flat_date'], ['analytics.mv_lead_lite', 'mv_lead_lite_created_inc'], ['callyzer.calls', 'calls_number_time'], ['analytics.mv_bde_checks', 'mv_bde_checks_at'], ['analytics.mv_bde_call_log', 'mv_bde_call_log_day']] as const) {
+    // + the Sales calls by date (sql/081, 2026-12-15): the Call basis of Lead Call Analytics reads one date range of them
+    for (const [view, index] of [['analytics.mv_touch_flat', 'mv_touch_flat_date'], ['analytics.mv_lead_lite', 'mv_lead_lite_created_inc'], ['callyzer.calls', 'calls_number_time'], ['analytics.mv_bde_checks', 'mv_bde_checks_at'], ['analytics.mv_bde_call_log', 'mv_bde_call_log_day'], ['analytics.mv_sales_call', 'mv_sales_call_time']] as const) {
       const t1 = Date.now();
       await sql.begin(async (tx) => {
         await tx`SET LOCAL statement_timeout = 0`;
