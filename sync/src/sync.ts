@@ -717,6 +717,19 @@ async function refreshViews(): Promise<void> {
     return tx<{ view_name: string; row_count: number; seconds: number }[]>`SELECT * FROM analytics.refresh_all(${NIGHTLY})`;
   });
   for (const r of rows) console.log(`[refresh] ${r.view_name}: ${r.row_count} rows in ${r.seconds}s`);
+  // (2026-12-09, sql/080) a full BDE checks rebuild fills a side table; it is swapped in here, in its own short transaction: inside
+  // refresh_all the swap's exclusive lock would be held until the whole refresh commits and block the Calls page. The function waits at most
+  // 10 s for the lock and otherwise copies the rows. Nothing to swap on most runs (the 06:00 run replaces only the last 7 days).
+  try {
+    const t1 = Date.now();
+    const [sw] = await sql.begin(async (tx) => {
+      await tx`SET LOCAL statement_timeout = 0`;
+      return tx<{ how: string }[]>`SELECT analytics.swap_bde_checks() AS how`;
+    });
+    console.log(`[refresh] BDE checks side copy: ${sw?.how} (${((Date.now() - t1) / 1000).toFixed(1)}s)`);
+  } catch (e) {
+    console.log(`[refresh] BDE checks swap failed, the live table keeps its rows and the next 06:00 run rebuilds: ${(e as Error).message}`);
+  }
   // Date order (sql/057, 2026-11-28): the two views the dashboard reads most are kept in date order so a date window reads only its own
   // pages (random order made every Overview statement read ~150 MB). REFRESH CONCURRENTLY changes rows in place and the order decays, so
   // the nightly run rewrites them with CLUSTER (exclusive lock while it runs, so a manual daytime "Sync now" skips it). The VACUUM below
@@ -724,7 +737,9 @@ async function refreshViews(): Promise<void> {
   if (NIGHTLY) {
     // + callyzer.calls in phone-number order (2026-11-30): Lead Call Analytics reads a lead's calls by number; in load order (staff by
     // staff) one lead's calls sat on many pages and a cold view took ~25 s instead of ~4 s
-    for (const [view, index] of [['analytics.mv_touch_flat', 'mv_touch_flat_date'], ['analytics.mv_lead_lite', 'mv_lead_lite_created_inc'], ['callyzer.calls', 'calls_number_time']] as const) {
+    // + the BDE checks and BDE call log by date (2026-12-15): the Calls page's BDE activity check reads one date range of each. The checks
+    //   table was in random date order (correlation 0.00): 1-14 Dec took 34 s of random reads, ~500 MB per view. Runs after the side-copy swap.
+    for (const [view, index] of [['analytics.mv_touch_flat', 'mv_touch_flat_date'], ['analytics.mv_lead_lite', 'mv_lead_lite_created_inc'], ['callyzer.calls', 'calls_number_time'], ['analytics.mv_bde_checks', 'mv_bde_checks_at'], ['analytics.mv_bde_call_log', 'mv_bde_call_log_day']] as const) {
       const t1 = Date.now();
       await sql.begin(async (tx) => {
         await tx`SET LOCAL statement_timeout = 0`;
