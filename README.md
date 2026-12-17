@@ -212,16 +212,9 @@ The reconciliation sheet (dashboard vs Tableau vs Metabase, with the figures) is
 4. **UI**: wrap the chart in `<ChartCard>` (gives you help "?", table toggle, PNG/CSV, empty/error/skeleton states) and use the primitives in `web/src/charts/index.tsx` (`HBars`, `VBars`, `Lines`, `Heatmap`, `QuadrantScatter`, `TrendChart`). For a plain "by dimension" bar chart, `<BreakdownCard dim="…" />` is enough - it already cross-filters.
 5. Cross-filter by calling `toggleValue(dim, value)` from `useFilters()`; the dim must exist in `LEAD_DIMS` / `TOUCH_DIMS` (`api/src/filters.ts`) and `LIST_DIMS` (`web/src/lib/filters.ts`).
 
-## 9b. Calling planner (Calling page, 17 Dec 2026)
+## 9b. Calling planner (moved out, 17 Dec 2026)
 
-Daily calling lists for temporary calling members, in the separate schema `calling` (`sql/082_calling.sql`, `sql/083_calling_agents.sql`); nothing in `analytics.*` or `salesforce.*` is touched.
-
-* **Head** (Admin and Manager accounts) sees task analysis, member analysis, the daily limits, the member list and the lead upload.
-* **Members** are their own accounts in `calling.agents` (username + password, not app logins), added by the head on the Calling page. They sign in at **`/caller`**: pick their name from a dropdown (the last one used is preselected), type the password, and stay signed in for a year until they log out (cookie `lt_caller`, sessions in `calling.agent_sessions`). 8 wrong passwords lock the name for 15 minutes. **Set new password** on the Calling page resets it and signs the member out everywhere; **Disable** blocks the account. Each member sees only today's own tasks (`/api/caller/*`), with full phone numbers.
-* **Upload**: a CSV or Excel file is read in the browser (first row = column names; name, number, alternate number and school are found by header, other columns are kept) and sent in chunks of 2,000 rows. A number already in the file or already in the system (any lead's number) is skipped.
-* **Daily list**: up to `fresh_per_day` fresh calls (second tries first, then leads given earlier and not called, then new leads from the pool) and up to `followup_per_day` follow-ups (earliest due first). A member's list tops itself up when they open it; **Distribute** does every member at once and shares the pool in turns.
-* **Outcomes**: not connected once -> second try the next day after 12:00 IST; not connected twice -> closed. Connected -> interested (kept for the payment-link blast, not a daily task), follow-up (date, tomorrow by default), not interested (closed) or disqualified (closed, with a reason). Members can add a number and make it primary.
-* **To go live**: run `sql/082_calling.sql`, then `sql/083_calling_agents.sql` (moves owners from BDE users to `calling.agents`; open tasks are cleared and their leads go back to the pool) once in the Supabase SQL editor, then deploy as usual (`npm run deploy`). Rollback: `DROP SCHEMA calling CASCADE;`. If Cloudflare Access is still turned on for the domain, add a Bypass policy for `/caller` and `/api/caller/*`, or members are stopped at the Access login.
+The calling planner is its own app now: repo `eduport-bi/eduport-calling`, live at https://leadcalling.eduportbi.workers.dev. Its data stays in schema `calling` of this database (`sql/082`, `sql/083` here, later files in that repo); this app no longer reads or writes it.
 
 ## 10. Security notes
 

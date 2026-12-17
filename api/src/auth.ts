@@ -88,9 +88,7 @@ export const authMiddleware = createMiddleware<AppEnv>(async (c, next) => {
     const site = c.req.header('sec-fetch-site');
     if (site && site !== 'same-origin' && site !== 'none') return c.json({ error: { code: 'forbidden', message: 'cross-site request blocked' } }, 403);
   }
-  // /api/caller/*: the calling members' own sign-in (routes/caller.ts checks their session itself, sql/083)
-  const path = new URL(c.req.url).pathname;
-  if (PUBLIC.has(path) || path.startsWith('/api/caller/')) { await next(); return; }
+  if (PUBLIC.has(new URL(c.req.url).pathname)) { await next(); return; }
   if (c.req.header(INTERNAL_HEADER) === INTERNAL_TOKEN()) { c.set('user', { email: 'warm-up', role: c.req.header(INTERNAL_ROLE_HEADER) === 'bde' ? 'bde' : 'analyst' }); await next(); return; }
   // the deploy script and the sync job warm the cache as soon as they finish (a deploy empties it, a sync changes the data version):
   // the shared secret opens exactly one endpoint
