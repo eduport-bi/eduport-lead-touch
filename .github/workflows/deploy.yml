@@ -1,0 +1,36 @@
+# Deploys the Worker (API + web app) to Cloudflare on every push to main, the same as `npm run deploy` on a PC.
+# Secrets (repo Settings -> Secrets and variables -> Actions):
+#   CLOUDFLARE_API_TOKEN  required; template "Edit Cloudflare Workers" plus Account > Hyperdrive > Edit
+#   WARM_SECRET           optional; warms the response cache right after the deploy (else the next cron run does)
+name: deploy
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+concurrency:
+  group: deploy
+  cancel-in-progress: false
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+      WARM_SECRET: ${{ secrets.WARM_SECRET }}
+    steps:
+      - name: Check token
+        id: token
+        run: |
+          if [ -z "$CLOUDFLARE_API_TOKEN" ]; then echo "::warning::CLOUDFLARE_API_TOKEN secret not set, skipping deploy"; echo "ok=false" >> "$GITHUB_OUTPUT"; else echo "ok=true" >> "$GITHUB_OUTPUT"; fi
+      - uses: actions/checkout@v4
+        if: steps.token.outputs.ok == 'true'
+      - uses: actions/setup-node@v4
+        if: steps.token.outputs.ok == 'true'
+        with:
+          node-version: 22
+      - name: Install
+        if: steps.token.outputs.ok == 'true'
+        run: npm --prefix api ci && npm --prefix web ci
+      - name: Deploy
+        if: steps.token.outputs.ok == 'true'
+        run: npm run deploy
