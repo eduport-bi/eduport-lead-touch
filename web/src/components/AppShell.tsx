@@ -22,6 +22,7 @@ export const NAV = [
   { to: '/calls', label: 'Lead Call Analytics', icon: <Icon.Touch /> },   // real Callyzer data, live since 2026-11-30
   { to: '/analysis', label: 'Analysis', icon: <Icon.Table /> },
   { to: '/leads', label: 'Lead Explorer', icon: <Icon.Users /> },
+  { to: '/calling', label: 'Calling', icon: <Icon.Check /> },   // calling planner (sql/082): head view for Admin / Manager, own tasks for BDE
 ];
 
 export function AppShell() {
@@ -48,7 +49,7 @@ export function AppShell() {
   const updating = useUpdating();
   const syncErr = meta?.syncState.some((s) => s.last_error);
   const path = useLocation().pathname;
-  const noFilters = path.startsWith('/analysis') || path.startsWith('/access');   // Analysis works from the uploaded file, Access is not data
+  const noFilters = path.startsWith('/analysis') || path.startsWith('/access') || path.startsWith('/calling');   // Analysis works from the uploaded file, Access and Calling are not dashboard data
 
   return (
     <div className="flex min-h-screen">

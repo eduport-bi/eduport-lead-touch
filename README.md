@@ -212,6 +212,16 @@ The reconciliation sheet (dashboard vs Tableau vs Metabase, with the figures) is
 4. **UI**: wrap the chart in `<ChartCard>` (gives you help "?", table toggle, PNG/CSV, empty/error/skeleton states) and use the primitives in `web/src/charts/index.tsx` (`HBars`, `VBars`, `Lines`, `Heatmap`, `QuadrantScatter`, `TrendChart`). For a plain "by dimension" bar chart, `<BreakdownCard dim="…" />` is enough - it already cross-filters.
 5. Cross-filter by calling `toggleValue(dim, value)` from `useFilters()`; the dim must exist in `LEAD_DIMS` / `TOUCH_DIMS` (`api/src/filters.ts`) and `LIST_DIMS` (`web/src/lib/filters.ts`).
 
+## 9b. Calling planner (Calling page, 17 Dec 2026)
+
+Daily calling lists for the BDE team, in the separate schema `calling` (`sql/082_calling.sql`); nothing in `analytics.*` or `salesforce.*` is touched.
+
+* **Head** (Admin and Manager accounts) sees task analysis, member analysis, the daily limits and the lead upload. **Members** are the active BDE accounts; each sees only today's own tasks (`GET /api/calling/me`), with full phone numbers.
+* **Upload**: a CSV or Excel file is read in the browser (first row = column names; name, number, alternate number and school are found by header, other columns are kept) and sent in chunks of 2,000 rows. A number already in the file or already in the system (any lead's number) is skipped.
+* **Daily list**: up to `fresh_per_day` fresh calls (second tries first, then leads given earlier and not called, then new leads from the pool) and up to `followup_per_day` follow-ups (earliest due first). A member's list tops itself up when they open it; **Distribute** does every member at once and shares the pool in turns.
+* **Outcomes**: not connected once -> second try the next day after 12:00 IST; not connected twice -> closed. Connected -> interested (kept for the payment-link blast, not a daily task), follow-up (date, tomorrow by default), not interested (closed) or disqualified (closed, with a reason). Members can add a number and make it primary.
+* **To go live**: run `sql/082_calling.sql` once in the Supabase SQL editor, then deploy as usual (`npm run deploy`). Rollback: `DROP SCHEMA calling CASCADE;`.
+
 ## 10. Security notes
 
 * The browser never sees Postgres; credentials live only in Hyperdrive and `sync/.env`.
