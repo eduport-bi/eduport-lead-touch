@@ -13,7 +13,7 @@ export const CLOSED: LeadStatus[] = ['not_interested', 'disqualified', 'not_conn
 
 export interface Settings { fresh_per_day: number; followup_per_day: number; retry_hour: number }
 export interface MemberRow {
-  id: number; name: string; email: string; fresh: number; fresh_done: number; followups: number; followups_done: number; calls: number; connected: number;
+  id: number; name: string; username: string; fresh: number; fresh_done: number; followups: number; followups_done: number; calls: number; connected: number;
   interested: number; followup: number; not_interested: number; disqualified: number; not_connected: number;
 }
 export interface UploadRow { id: number; file_name: string; uploaded_by: string; uploaded_at: string; rows_total: number; added: number; dup_file: number; dup_existing: number; invalid: number }
@@ -40,12 +40,30 @@ export const api = {
   distribute: () => authCall<{ added: number }>('/calling/distribute', { method: 'POST' }),
   startUpload: (file_name: string) => authCall<{ id: number }>('/calling/uploads', { body: { file_name } }),
   uploadRows: (id: number, rows: LeadRow[]) => authCall<{ added: number; dup_file: number; dup_existing: number; invalid: number }>(`/calling/uploads/${id}/rows`, { body: { rows } }),
-  myDay: () => authCall<MyDay>('/calling/me'),
-  lead: (id: number) => authCall<LeadDetail>(`/calling/leads/${id}`),
-  outcome: (id: number, body: { result: CallResult; date?: string | null; reason?: string | null; note?: string | null }) => authCall<{ label: string }>(`/calling/leads/${id}/outcome`, { body }),
-  addNumber: (id: number, number: string, primary: boolean) => authCall(`/calling/leads/${id}/numbers`, { body: { number, primary } }),
-  setPrimary: (id: number, number_id: number) => authCall(`/calling/leads/${id}/primary`, { body: { number_id } }),
+  agents: () => authCall<AgentRow[]>('/calling/agents'),
+  addAgent: (a: { username: string; name: string; password: string }) => authCall<{ id: number }>('/calling/agents', { body: a }),
+  patchAgent: (id: number, body: { name?: string; password?: string; is_active?: boolean }) => authCall(`/calling/agents/${id}`, { method: 'PATCH', body }),
 };
+
+/** the member sign-in (/caller, api/src/routes/caller.ts) */
+export interface Agent { id: number; username: string; name: string }
+export const callerApi = {
+  names: () => authCall<{ username: string; name: string }[]>('/caller/names'),
+  status: () => authCall<{ agent: Agent | null }>('/caller/status'),
+  login: (username: string, password: string) => authCall<{ agent: Agent }>('/caller/login', { body: { username, password } }),
+  logout: () => authCall('/caller/logout', { body: {} }),
+  day: () => authCall<MyDay>('/caller/day'),
+};
+
+/** a lead's routes: '/caller' for a member (own leads), '/calling' for the head */
+export type LeadBase = '/caller' | '/calling';
+export const leadApi = (base: LeadBase) => ({
+  lead: (id: number) => authCall<LeadDetail>(`${base}/leads/${id}`),
+  outcome: (id: number, body: { result: CallResult; date?: string | null; reason?: string | null; note?: string | null }) => authCall<{ label: string }>(`${base}/leads/${id}/outcome`, { body }),
+  addNumber: (id: number, number: string, primary: boolean) => authCall(`${base}/leads/${id}/numbers`, { body: { number, primary } }),
+  setPrimary: (id: number, number_id: number) => authCall(`${base}/leads/${id}/primary`, { body: { number_id } }),
+});
+export interface AgentRow { id: number; username: string; name: string; is_active: boolean; last_login_at: string | null; password_set_at: string; created_at: string; created_by: string | null; signed_in: number }
 
 // ---------------------------------------------------------------- dates (IST calendar days as YYYY-MM-DD)
 export function addDays(day: string, n: number): string {

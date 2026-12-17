@@ -22,7 +22,7 @@ export const NAV = [
   { to: '/calls', label: 'Lead Call Analytics', icon: <Icon.Touch /> },   // real Callyzer data, live since 2026-11-30
   { to: '/analysis', label: 'Analysis', icon: <Icon.Table /> },
   { to: '/leads', label: 'Lead Explorer', icon: <Icon.Users /> },
-  { to: '/calling', label: 'Calling', icon: <Icon.Check /> },   // calling planner (sql/082): head view for Admin / Manager, own tasks for BDE
+  { to: '/calling', label: 'Calling', icon: <Icon.Check /> },   // calling planner head view (sql/082, 083); members use /caller
 ];
 
 export function AppShell() {
@@ -30,7 +30,7 @@ export function AppShell() {
   const { dark, toggle } = useTheme();
   const { user } = useAuth();
   const all = NAV;
-  const base = canExplore(user?.role) ? all : all.filter((n) => n.to !== '/leads');
+  const base = canExplore(user?.role) ? all : all.filter((n) => n.to !== '/leads' && n.to !== '/calling');   // BDE: no Lead explorer, no Calling (head view)
   const nav = user?.role === 'admin' ? [...base, { to: '/access', label: 'Access', icon: <Icon.Users /> }] : base;
   const asOf = meta?.dataAsOf;
   // the filter pane stays under the top bar while the page scrolls (user, 2026-12-01); the top bar's height changes when it wraps, so it is

@@ -1,6 +1,6 @@
 import { Fragment, useEffect, useState } from 'react';
 import { fmtDateTime } from '../lib/format';
-import { api, addDays, CLOSED, fmtDay, fmtTime, STATUS_LABEL, type CallResult, type LeadDetail } from '../lib/calling';
+import { leadApi, addDays, CLOSED, fmtDay, fmtTime, STATUS_LABEL, type CallResult, type LeadBase, type LeadDetail } from '../lib/calling';
 import { Icon } from './ui';
 
 type Step = 'call' | 'outcome' | 'followup' | 'disqualify' | 'done';
@@ -8,7 +8,8 @@ const eventText = (e: { action: string; detail: string | null }) => e.action ===
 const REASONS = ['Wrong or fake number', 'Not a student / wrong person', 'Already joined elsewhere', 'Other'];
 
 /** One lead: call outcome steps, numbers (add / make primary) and history. `today` is the IST day of the list. */
-export function CallingLead({ id, today, onClose, onSaved }: { id: number; today: string; onClose: () => void; onSaved: () => void }) {
+export function CallingLead({ id, today, base, onClose, onSaved }: { id: number; today: string; base: LeadBase; onClose: () => void; onSaved: () => void }) {
+  const api = leadApi(base);
   const [d, setD] = useState<LeadDetail | null>(null);
   const [err, setErr] = useState<string | null>(null);
   const [step, setStep] = useState<Step>('call');

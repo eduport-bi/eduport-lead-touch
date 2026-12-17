@@ -31,7 +31,13 @@ const queryClient = new QueryClient({
   },
 } as ConstructorParameters<typeof QueryClient>[0]);
 
-ReactDOM.createRoot(document.getElementById('root')!).render(
+// /caller: the calling members' own app with its own sign-in (sql/083), outside the dashboard login
+const CallerApp = React.lazy(() => import('./caller/CallerApp'));
+const isCaller = window.location.pathname === '/caller' || window.location.pathname.startsWith('/caller/');
+
+ReactDOM.createRoot(document.getElementById('root')!).render(isCaller ? (
+  <React.StrictMode><React.Suspense fallback={null}><CallerApp /></React.Suspense></React.StrictMode>
+) : (
   <React.StrictMode>
     <QueryClientProvider client={queryClient}>
       <AuthGate>
@@ -42,5 +48,5 @@ ReactDOM.createRoot(document.getElementById('root')!).render(
         </BrowserRouter>
       </AuthGate>
     </QueryClientProvider>
-  </React.StrictMode>,
-);
+  </React.StrictMode>
+));

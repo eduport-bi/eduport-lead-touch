@@ -1,14 +1,15 @@
 import { useEffect, useRef, useState } from 'react';
-import { useAuth } from '../lib/auth';
+import { Navigate } from 'react-router-dom';
+import { generatePassword, useAuth } from '../lib/auth';
 import { fmtDateTime, fmtInt } from '../lib/format';
-import { api, fmtDay, fmtTime, parseLeadFile, type MyDay, type Overview, type ParsedFile, type Task } from '../lib/calling';
-import { CallingLead } from '../components/CallingLead';
+import { api, fmtDay, parseLeadFile, type AgentRow, type Overview, type ParsedFile } from '../lib/calling';
 import { ErrorNote, Icon, PageHeader, Skeleton } from '../components/ui';
 
-/** Calling planner: the head (Admin / Manager) sees task analysis, member analysis and the lead upload; a BDE sees only today's tasks. */
+/** Calling planner, head view (Admin / Manager): task analysis, member analysis, members and the lead upload. The members
+ *  themselves sign in on /caller (src/caller/CallerApp.tsx). BDE dashboard accounts do not see this page. */
 export default function Calling() {
   const { user } = useAuth();
-  return user?.role === 'bde' ? <MyCalls /> : <CallingHead />;
+  return user?.role === 'bde' ? <Navigate to="/" replace /> : <CallingHead />;
 }
 
 const Bar = ({ done, total }: { done: number; total: number }) => (
@@ -48,7 +49,7 @@ function CallingHead() {
   const t = o.members.reduce((a, m) => ({ f: a.f + m.fresh, fd: a.fd + m.fresh_done, u: a.u + m.followups, ud: a.ud + m.followups_done, c: a.c + m.calls, cn: a.cn + m.connected }), { f: 0, fd: 0, u: 0, ud: 0, c: 0, cn: 0 });
   return (
     <div className="space-y-4">
-      <PageHeader title="Calling" subtitle={`${fmtDay(o.day)} · ${o.members.length} BDE members · ${o.settings.fresh_per_day} fresh calls + ${o.settings.followup_per_day} follow-ups each per day`} />
+      <PageHeader title="Calling" subtitle={`${fmtDay(o.day)} · ${o.members.length} active members · ${o.settings.fresh_per_day} fresh calls + ${o.settings.followup_per_day} follow-ups each per day`} />
 
       <section className="space-y-3">
         <h2 className="text-sm font-semibold text-ink">Task analysis</h2>
@@ -70,7 +71,7 @@ function CallingHead() {
           <button className="btn !py-1.5" disabled={busy} onClick={saveLimits}>Save limits</button>
           <button className="btn btn-primary !py-1.5" disabled={busy} onClick={distribute}>Distribute today's tasks</button>
           {msg && <span className="text-xs text-ink-2">{msg}</span>}
-          <p className="w-full text-[11px] text-ink-3">Each BDE's list also fills itself when they open it. Distribute shares the new leads in turns, so a small pool is split evenly.</p>
+          <p className="w-full text-[11px] text-ink-3">Each member's list also fills itself when they open it. Distribute shares the new leads in turns, so a small pool is split evenly.</p>
         </div>
       </section>
 
@@ -82,19 +83,20 @@ function CallingHead() {
             <tbody>
               {o.members.map((m) => { const tot = m.fresh + m.followups, done = m.fresh_done + m.followups_done; return (
                 <tr key={m.id}>
-                  <td className="td font-medium">{m.name || m.email}</td>
+                  <td className="td font-medium">{m.name || m.username}</td>
                   <td className="td">{m.fresh_done} / {m.fresh}</td><td className="td">{m.followups_done} / {m.followups}</td>
                   <td className="td">{m.calls}</td><td className="td">{m.connected}</td>
                   <td className="td">{m.interested}</td><td className="td">{m.followup}</td><td className="td">{m.not_interested}</td><td className="td">{m.disqualified}</td><td className="td">{m.not_connected}</td>
                   <td className="td w-32">{tot ? Math.round((done / tot) * 100) : 0}%<Bar done={done} total={tot} /></td>
                 </tr>); })}
-              {!o.members.length && <tr><td className="td text-ink-3" colSpan={11}>No BDE accounts yet: add them on the Access page with the role BDE.</td></tr>}
+              {!o.members.length && <tr><td className="td text-ink-3" colSpan={11}>No members yet: add them under Members below.</td></tr>}
             </tbody>
           </table>
         </div>
         <p className="mt-2 text-[11px] text-ink-3">Today columns: done / given. Interested to Not connected: all leads each member holds at that stage.</p>
       </section>
 
+      <Members onChange={load} />
       <Upload onDone={load} uploads={o.uploads} />
     </div>
   );
@@ -165,54 +167,69 @@ function Upload({ onDone, uploads }: { onDone: () => void; uploads: Overview['up
   );
 }
 
-// ================================================================ member
-function MyCalls() {
-  const [d, setD] = useState<MyDay | null>(null);
-  const [err, setErr] = useState<unknown>(null);
-  const [open, setOpen] = useState<number | null>(null);
-  const load = async () => { try { setD(await api.myDay()); setErr(null); } catch (e) { setErr(e); } };
-  useEffect(() => { load(); const t = setInterval(() => { if (document.visibilityState === 'visible') load(); }, 120_000); return () => clearInterval(t); }, []);
+function Members({ onChange }: { onChange: () => void }) {
+  const [rows, setRows] = useState<AgentRow[] | null>(null);
+  const [err, setErr] = useState<string | null>(null);
+  const [form, setForm] = useState<{ id: number | null; username: string; name: string; password: string } | null>(null);
+  const [shown, setShown] = useState<{ who: string; password: string } | null>(null);
+  const [copied, setCopied] = useState(false);
+  const link = `${location.origin}/caller`;
+  const load = async () => { try { setRows(await api.agents()); setErr(null); } catch (e) { setErr((e as Error).message); } };
+  useEffect(() => { load(); }, []);
 
-  if (err && !d) return <ErrorNote error={err} onRetry={load} />;
-  if (!d) return <div className="space-y-3">{Array.from({ length: 6 }).map((_, i) => <Skeleton key={i} className="h-16" />)}</div>;
+  const save = async (e: React.FormEvent) => {
+    e.preventDefault(); if (!form) return; setErr(null);
+    try {
+      if (form.id === null) await api.addAgent({ username: form.username.trim(), name: form.name.trim(), password: form.password });
+      else await api.patchAgent(form.id, { password: form.password });
+      setShown({ who: form.name || form.username, password: form.password }); setForm(null); await load(); onChange();
+    } catch (x) { setErr((x as Error).message); }
+  };
+  const toggle = async (a: AgentRow) => {
+    if (a.is_active && !confirm(`Disable ${a.name || a.username}? They are signed out and get no new tasks. Their leads stay with them.`)) return;
+    try { await api.patchAgent(a.id, { is_active: !a.is_active }); await load(); onChange(); } catch (x) { setErr((x as Error).message); }
+  };
+  const copy = async () => { try { await navigator.clipboard.writeText(link); setCopied(true); setTimeout(() => setCopied(false), 1500); } catch { /* shown as text */ } };
 
-  const fresh = d.tasks.filter((t) => t.kind !== 'followup'), fus = d.tasks.filter((t) => t.kind === 'followup');
-  const done = (l: Task[]) => l.filter((t) => t.done).length;
   return (
-    <div className="mx-auto max-w-3xl space-y-4">
-      <PageHeader title="My calls" subtitle={fmtDay(d.day)} />
-      <div className="grid grid-cols-2 gap-3">
-        <div className="card !p-3"><div className="text-2xl font-semibold tabular-nums">{done(fresh)} <span className="text-base text-ink-3">/ {fresh.length}</span></div><div className="text-xs text-ink-2">Fresh calls</div><Bar done={done(fresh)} total={fresh.length} /></div>
-        <div className="card !p-3"><div className="text-2xl font-semibold tabular-nums">{done(fus)} <span className="text-base text-ink-3">/ {fus.length}</span></div><div className="text-xs text-ink-2">Follow-ups</div><Bar done={done(fus)} total={fus.length} /></div>
+    <section className="card space-y-3">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <h2 className="text-sm font-semibold text-ink">Members</h2>
+        <button className="btn btn-primary" onClick={() => { setShown(null); setForm({ id: null, username: '', name: '', password: generatePassword() }); }}><Icon.Plus /> Add member</button>
       </div>
-      <TaskList title="Fresh calls" note="new leads and second tries" tasks={fresh} onOpen={setOpen} />
-      <TaskList title="Follow-ups" tasks={fus} onOpen={setOpen} />
-      {open !== null && <CallingLead id={open} today={d.day} onClose={() => { setOpen(null); load(); }} onSaved={load} />}
-    </div>
-  );
-}
-
-function TaskList({ title, note, tasks, onOpen }: { title: string; note?: string; tasks: Task[]; onOpen: (id: number) => void }) {
-  return (
-    <section>
-      <h2 className="mb-2 flex flex-wrap items-baseline gap-2 text-sm font-semibold text-ink">{title}<span className="text-xs font-normal text-ink-3">{tasks.filter((t) => t.done).length} of {tasks.length} done{note ? ` · ${note}` : ''}</span></h2>
-      <div className="space-y-2">
-        {tasks.map((t) => {
-          const sub = t.kind === 'followup' ? `Follow-up due ${fmtDay(t.due_date)}` : t.kind === 'retry' ? 'Not connected yesterday · second try' : Object.entries(t.extra ?? {}).slice(0, 2).map(([k, v]) => `${k} ${v}`).join(' · ') || 'New lead';
-          return (
-            <div key={t.lead_id} className={`card flex items-center justify-between gap-3 !p-3 ${t.done ? 'opacity-60' : ''}`}>
-              <div className="min-w-0">
-                <div className="truncate text-sm font-semibold">{t.name || 'No name'}</div>
-                <div className="truncate text-xs text-ink-2">{[t.number, t.school].filter(Boolean).join(' · ')}</div>
-                <div className="truncate text-xs text-ink-3">{sub}</div>
-                {t.done && t.outcome && <div className="text-xs font-medium text-accent">Done · {t.outcome}</div>}
-                {t.locked && <div className="text-xs font-medium text-amber-700">Opens at {fmtTime(t.retry_after)}</div>}
-              </div>
-              <button className={`btn shrink-0 !px-4 !py-2 !text-sm ${t.done ? '' : 'btn-primary'}`} onClick={() => onOpen(t.lead_id)}>{t.done ? 'View' : 'Call'}</button>
-            </div>
-          );
-        })}
-        {!tasks.length && <p className="py-3 text-xs text-ink-3">Nothing here today.</p>}
+      <p className="text-xs text-ink-2">Members sign in at <b className="select-all">{link}</b> <button className="text-accent underline" onClick={copy}>{copied ? 'Copied' : 'Copy link'}</button>: they pick their name, type the password and stay signed in until they log out. Forgot the password? Set a new one here.</p>
+      {form && (
+        <form className="flex flex-wrap items-end gap-2 rounded-xl bg-surface-2 p-3" onSubmit={save}>
+          {form.id === null && <>
+            <label className="text-xs font-medium text-ink-2">Name<input className="input mt-1 block w-44 !py-1.5 !text-sm" value={form.name} onChange={(e) => setForm({ ...form, name: e.target.value })} placeholder="Shown in the login list" /></label>
+            <label className="text-xs font-medium text-ink-2">Username<input className="input mt-1 block w-36 !py-1.5 !text-sm" value={form.username} onChange={(e) => setForm({ ...form, username: e.target.value })} required /></label>
+          </>}
+          {form.id !== null && <span className="pb-2 text-sm font-semibold">New password for {form.name}</span>}
+          <label className="text-xs font-medium text-ink-2">Password<input className="input mt-1 block w-40 !py-1.5 !text-sm" value={form.password} onChange={(e) => setForm({ ...form, password: e.target.value })} required /></label>
+          <button className="btn btn-primary !py-1.5">{form.id === null ? 'Add member' : 'Set password'}</button>
+          <button type="button" className="btn !py-1.5" onClick={() => setForm(null)}>Cancel</button>
+          <p className="w-full text-[11px] text-ink-3">At least 8 characters with letters and a number. Give it to the member; it is not shown again.</p>
+        </form>
+      )}
+      {shown && <div className="rounded-lg border border-emerald-300 bg-emerald-50 px-3 py-2 text-xs text-emerald-800">Password for <b>{shown.who}</b>: <b className="select-all">{shown.password}</b> <button className="ml-2 underline" onClick={() => setShown(null)}>hide</button></div>}
+      {err && <div className="rounded-lg border border-red-300 bg-red-50 px-3 py-2 text-xs text-red-700">{err}</div>}
+      <div className="overflow-x-auto">
+        <table className="w-full">
+          <thead><tr>{['Name', 'Username', 'Status', 'Last sign-in', 'Signed-in devices', ''].map((h, i) => <th key={i} className="th">{h}</th>)}</tr></thead>
+          <tbody>
+            {(rows ?? []).map((a) => (
+              <tr key={a.id} className={a.is_active ? '' : 'opacity-50'}>
+                <td className="td font-medium">{a.name || '–'}</td><td className="td">{a.username}</td><td className="td">{a.is_active ? 'Active' : 'Disabled'}</td>
+                <td className="td">{fmtDateTime(a.last_login_at)}</td><td className="td">{a.signed_in}</td>
+                <td className="td text-right">
+                  {a.is_active && <button className="btn mr-1" onClick={() => { setShown(null); setForm({ id: a.id, username: a.username, name: a.name || a.username, password: generatePassword() }); }}>Set new password</button>}
+                  <button className="btn" onClick={() => toggle(a)}>{a.is_active ? 'Disable' : 'Enable'}</button>
+                </td>
+              </tr>
+            ))}
+            {rows && !rows.length && <tr><td className="td text-ink-3" colSpan={6}>No members yet.</td></tr>}
+          </tbody>
+        </table>
       </div>
     </section>
   );
