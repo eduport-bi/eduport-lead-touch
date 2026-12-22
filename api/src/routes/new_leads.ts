@@ -363,14 +363,22 @@ newLeads.get('/overview/new_leads/summary', (c) =>
       WITH sel AS (
         SELECT l.lead_id, l.phone_key, l.lead_stage, l.class_group, l.lead_source, l.owner_name, l.district, l.best_ic_status, l.lm_reason,
                EXISTS (SELECT 1 FROM analytics.mv_touch_flat t WHERE t.lead_id = l.lead_id) AS touched, ${leadAnchor(sql, f, periods.current, q)} AS anchor
-        FROM analytics.v_lead_lite l WHERE ${where}),
+        -- (2026-12-22) the nightly copy of v_lead_lite (sql/035), as the Overview tiles: the live view works out class_group per lead (a function
+        -- with lookups) and reads the whole Salesforce lead table. A search reads the live view: names and e-mails are not in the copy.
+        FROM ${(q.q ?? '').trim() ? sql`analytics.v_lead_lite` : sql`analytics.mv_lead_lite`} l WHERE ${where}),
       -- payers = leads with a payment on/after their anchor (and in the payment-date window when it is on); revenue = those payments
       -- (2026-12-08; was every payment of the latest payer account, any date)
       pay AS (
         SELECT s.lead_id, s.anchor, min(hp.user_id) AS user_id, sum(hp.amount) AS revenue
         FROM sel s JOIN analytics.mv_user_lead ul ON ul.lead_id = s.lead_id JOIN analytics.v_payment_all hp ON hp.user_id = ul.user_id
         WHERE ${VALID_ANY(sql)} AND hp.payment_date >= s.anchor ${payWin}
-        GROUP BY s.lead_id, s.anchor)
+        GROUP BY s.lead_id, s.anchor),
+      -- (2026-12-22) the touch splits count each lead once per value: the distinct values per lead first (small sorts inside one lead), then a
+      -- plain count. Was count(DISTINCT lead_id) over every touch x 5 dims: a 3-million-row sort spilling ~900 MB to disk on a 30-day view.
+      tk AS (
+        SELECT t.lead_id, array_agg(DISTINCT t.touch_point) AS a1, array_agg(DISTINCT t.source) AS a2, array_agg(DISTINCT t.medium) AS a3,
+               array_agg(DISTINCT t.campaign) AS a4, array_agg(DISTINCT t.staff) AS a5
+        FROM analytics.mv_touch_flat t JOIN sel s ON s.lead_id = (t.lead_id || '') GROUP BY t.lead_id)   -- (t.lead_id || ''): one pass over the table, not a walk of its lead index (random reads)
       SELECT '_total' AS dim, NULL::text AS key, count(*)::int AS leads, NULL::float8 AS revenue FROM sel
       UNION ALL
       SELECT '_touched', NULL, count(*) FILTER (WHERE touched)::int, NULL FROM sel
@@ -386,9 +394,9 @@ newLeads.get('/overview/new_leads/summary', (c) =>
                                  ('lm_reason', s.lm_reason), ('call_reason', CASE WHEN c.lead_id IS NULL THEN '(no call)' WHEN c.last_reason IS NULL THEN '(no reason recorded)' ELSE c.last_reason END)) AS d(dim, key)
       GROUP BY d.dim, d.key
       UNION ALL
-      SELECT d.dim, d.key, count(DISTINCT t.lead_id)::int, NULL
-      FROM analytics.mv_touch_flat t JOIN sel s ON s.lead_id = t.lead_id
-      CROSS JOIN LATERAL (VALUES ('touch_point', t.touch_point), ('source', t.source), ('medium', t.medium), ('campaign', t.campaign), ('staff', t.staff)) AS d(dim, key)
+      SELECT d.dim, d.key, count(*)::int, NULL
+      FROM tk CROSS JOIN LATERAL (SELECT 'touch_point', x FROM unnest(tk.a1) x UNION ALL SELECT 'source', x FROM unnest(tk.a2) x UNION ALL SELECT 'medium', x FROM unnest(tk.a3) x
+                                  UNION ALL SELECT 'campaign', x FROM unnest(tk.a4) x UNION ALL SELECT 'staff', x FROM unnest(tk.a5) x) AS d(dim, key)
       GROUP BY d.dim, d.key
       UNION ALL
       SELECT d.dim, d.key, count(DISTINCT pay.lead_id)::int, sum(hp.amount)::float8

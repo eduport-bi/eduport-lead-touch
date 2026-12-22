@@ -268,38 +268,57 @@ overview.get('/overview', (c) =>
     // cards (touch point, source, medium, campaign, staff) cannot include them: there is no touch to classify. "Converted" for these leads =
     // first valid payment on/after the creation day (any date); converted_first adds the window-start rule like the tile.
     const U_DIMS = ['lead_stage', 'ic_status', 'class_raw', 'lm_reason', 'lead_source', 'call_reason', 'ic_course'] as const;
-    const untouchedDims = (skip?: string) => sql<{ dim: string; key: string; leads: number; converted: number; converted_first: number; ics: number }[]>`
+    // (2026-12-22) each half of the page asks only for the rows it shows: the top half reads lead_stage / ic_status / stage_conv (the two
+    // funnels, the stage tiles), the lower half the lead-level cards. Both halves used to run every branch, so each Overview visit read the
+    // Salesforce call and interested-course tables twice (~0.7 GB). No part = everything (exports, older pages).
+    const U_TOP = ['lead_stage', 'ic_status', 'stage_conv'];
+    const U_REST = ['class_raw', 'lm_reason', 'lead_source', 'call_reason', 'ic_course', 'no_touch'];
+    const part = q.part === 'top' || q.part === 'rest' ? q.part : null;
+    const uWanted = part === 'top' ? U_TOP : part === 'rest' ? U_REST : [...U_TOP, ...U_REST];
+    type URowT = { dim: string; key: string; leads: number; converted: number; converted_first: number; ics: number };
+    // every branch names its columns: a branch can run alone (a filtered dim), and a UNION takes the names from its first branch
+    const untouchedDims = (skip?: string, only: readonly string[] = uWanted): Promise<URowT[]> => {
+      const has = (d: string) => only.includes(d);
+      const leadDims = ['lead_stage', 'class_raw', 'lm_reason', 'lead_source'].filter(has);
+      const branches: Frag[] = [];
+      if (leadDims.length) branches.push(sql`
+      SELECT d.dim, COALESCE(d.key, '(null)') AS key, count(DISTINCT c.lead_id)::int AS leads,
+             count(DISTINCT c.lead_id) FILTER (WHERE c.conv)::int AS converted, count(DISTINCT c.lead_id) FILTER (WHERE c.conv_first)::int AS converted_first, 0::int AS ics
+      FROM c CROSS JOIN LATERAL (VALUES ${sql.unsafe(leadDims.map((d) => `('${d}', c.${d})`).join(', '))}) AS d(dim, key)
+      GROUP BY 1, 2`);
+      if (has('call_reason')) branches.push(sql`
+      SELECT 'call_reason' AS dim, CASE WHEN lc.lead_id IS NULL THEN '(no call)' WHEN lc.last_reason IS NULL THEN '(no reason recorded)' ELSE lc.last_reason END AS key,
+             count(DISTINCT c.lead_id)::int AS leads, count(DISTINCT c.lead_id) FILTER (WHERE c.conv)::int AS converted, count(DISTINCT c.lead_id) FILTER (WHERE c.conv_first)::int AS converted_first, 0 AS ics
+      FROM c LEFT JOIN salesforce.lead_calls lc ON lc.lead_id = c.lead_id GROUP BY 2`);
+      if (has('ic_status')) branches.push(sql`
+      SELECT 'ic_status' AS dim, btrim(ic.status__c) AS key, count(DISTINCT c.lead_id)::int AS leads, 0 AS converted, 0 AS converted_first, count(*)::int AS ics
+      FROM c JOIN salesforce.interested_course__c ic ON ic.lead_master__c = c.lead_id AND ic.isdeleted = false
+      WHERE NULLIF(btrim(ic.status__c), '') IS NOT NULL GROUP BY 2`);
+      if (has('ic_course')) branches.push(sql`
+      SELECT 'ic_course' AS dim, ${icCourseExpr(sql)} AS key, count(DISTINCT c.lead_id)::int AS leads, count(DISTINCT c.lead_id) FILTER (WHERE c.conv)::int AS converted, count(DISTINCT c.lead_id) FILTER (WHERE c.conv_first)::int AS converted_first, 0 AS ics
+      FROM c JOIN salesforce.interested_course__c ic ON ic.lead_master__c = c.lead_id AND ic.isdeleted = false LEFT JOIN salesforce.course__c cr ON cr.id = ic.course__c
+      WHERE ${icCourseExpr(sql)} IS NOT NULL GROUP BY 2`);
+      if (has('no_touch')) branches.push(sql`
+      SELECT 'no_touch' AS dim, '(no touch)' AS key, count(*)::int AS leads, count(*) FILTER (WHERE c.conv)::int AS converted, count(*) FILTER (WHERE c.conv_first)::int AS converted_first, 0 AS ics FROM c`);
+      if (has('stage_conv')) branches.push(sql`
+      SELECT 'stage_conv' AS dim, k.key AS key, count(*)::int AS leads, 0 AS converted, 0 AS converted_first, 0 AS ics
+      FROM c CROSS JOIN LATERAL (VALUES ('total', c.lead_stage = 'Converted'), ('unpaid', c.lead_stage = 'Converted' AND c.first_pay IS NULL),
+                                        ('paid_other', c.conv AND c.lead_stage IS DISTINCT FROM 'Converted')) AS k(key, hit)
+      WHERE k.hit GROUP BY 2`);
+      if (!branches.length) return Promise.resolve([]);
+      const body = branches.slice(1).reduce((acc, br) => sql`${acc}
+      UNION ALL${br}`, branches[0]!);
+      return sql<URowT[]>`
       WITH u AS (
         SELECT l.lead_id, l.created_date, l.lead_stage, l.class_raw, l.lm_reason, l.lead_source,
                ${firstPay} AS first_pay
         FROM analytics.mv_lead_lite l WHERE ${newLeadWhere(sql, f, periods.current, { skip })}
           AND ${noTouch}),
-      c AS (SELECT u.*, ${uConvAny} AS conv, ${uAfter} AS conv_first FROM u)
-      SELECT d.dim, COALESCE(d.key, '(null)') AS key, count(DISTINCT c.lead_id)::int AS leads,
-             count(DISTINCT c.lead_id) FILTER (WHERE c.conv)::int AS converted, count(DISTINCT c.lead_id) FILTER (WHERE c.conv_first)::int AS converted_first, 0::int AS ics
-      FROM c CROSS JOIN LATERAL (VALUES ('lead_stage', c.lead_stage), ('class_raw', c.class_raw), ('lm_reason', c.lm_reason), ('lead_source', c.lead_source)) AS d(dim, key)
-      GROUP BY 1, 2
-      UNION ALL
-      SELECT 'call_reason', CASE WHEN lc.lead_id IS NULL THEN '(no call)' WHEN lc.last_reason IS NULL THEN '(no reason recorded)' ELSE lc.last_reason END,
-             count(DISTINCT c.lead_id)::int, count(DISTINCT c.lead_id) FILTER (WHERE c.conv)::int, count(DISTINCT c.lead_id) FILTER (WHERE c.conv_first)::int, 0
-      FROM c LEFT JOIN salesforce.lead_calls lc ON lc.lead_id = c.lead_id GROUP BY 2
-      UNION ALL
-      SELECT 'ic_status', btrim(ic.status__c), count(DISTINCT c.lead_id)::int, 0, 0, count(*)::int
-      FROM c JOIN salesforce.interested_course__c ic ON ic.lead_master__c = c.lead_id AND ic.isdeleted = false
-      WHERE NULLIF(btrim(ic.status__c), '') IS NOT NULL GROUP BY 2
-      UNION ALL
-      SELECT 'ic_course', ${icCourseExpr(sql)}, count(DISTINCT c.lead_id)::int, count(DISTINCT c.lead_id) FILTER (WHERE c.conv)::int, count(DISTINCT c.lead_id) FILTER (WHERE c.conv_first)::int, 0
-      FROM c JOIN salesforce.interested_course__c ic ON ic.lead_master__c = c.lead_id AND ic.isdeleted = false LEFT JOIN salesforce.course__c cr ON cr.id = ic.course__c
-      WHERE ${icCourseExpr(sql)} IS NOT NULL GROUP BY 2
-      UNION ALL
-      SELECT 'no_touch', '(no touch)', count(*)::int, count(*) FILTER (WHERE c.conv)::int, count(*) FILTER (WHERE c.conv_first)::int, 0 FROM c
-      UNION ALL
-      SELECT 'stage_conv', k.key, count(*)::int, 0, 0, 0
-      FROM c CROSS JOIN LATERAL (VALUES ('total', c.lead_stage = 'Converted'), ('unpaid', c.lead_stage = 'Converted' AND c.first_pay IS NULL),
-                                        ('paid_other', c.conv AND c.lead_stage IS DISTINCT FROM 'Converted')) AS k(key, hit)
-      WHERE k.hit GROUP BY 2`;
+      c AS (SELECT u.*, ${uConvAny} AS conv, ${uAfter} AS conv_first FROM u)${body}`.then((rows) => rows);
+    };
     const uFiltered: string[] = U_DIMS.filter((d) => (f[d] as string[] | undefined)?.length);
-    const untouchedCards = Promise.all([untouchedDims(), ...uFiltered.map((d) => untouchedDims(d))]).then(([shared, ...per]) => {
+    // a filtered dim gets its own statement without that filter; only its own rows are kept, so only its own branch runs
+    const untouchedCards = Promise.all([untouchedDims(), ...uFiltered.map((d) => (uWanted.includes(d) ? untouchedDims(d, [d]) : Promise.resolve([] as URowT[])))]).then(([shared, ...per]) => {
       const rows = (shared ?? []).filter((r) => r.dim === 'stage_conv' || !uFiltered.includes(r.dim));
       uFiltered.forEach((d, i) => rows.push(...(per[i] ?? []).filter((r) => r.dim === d)));
       return rows;
@@ -310,7 +329,6 @@ overview.get('/overview', (c) =>
     // part=top | rest (2026-11-26): the page asks for the first screen (tiles, Yet to connect, the two funnels) and the cards further down
     // separately, the lower part only when it is scrolled near, so the first screen does not queue behind 12 statements nobody looks at yet.
     // No part = everything (older pages, exports). The never-touched lead rows (untouched_dims) feed both halves, so both run them.
-    const part = q.part === 'top' || q.part === 'rest' ? q.part : null;
     const REST = new Set(['stale', 'touch_point', 'lead_source', 'class_raw', 'call_reason', 'medium', 'campaign', 'staff', 'daily', 'lm_reason', 'tat', 'last_touch', 'ic_course']);
     const want = (n: string) => !part || n === 'untouched_dims' || (part === 'rest') === REST.has(n);
     const none = (): Promise<never[]> => Promise.resolve([]);
