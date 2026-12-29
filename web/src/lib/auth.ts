@@ -12,7 +12,7 @@ export const ROLE_DESC: Record<AccountRole, string> = {
 export const canDownload = (role: AccountRole | undefined) => role !== 'bde';
 export const canExplore = (role: AccountRole | undefined) => role !== 'bde';
 export interface Account { id: number | null; email: string; name: string; role: AccountRole }
-export interface AuthStatus { mode: 'password' | 'none'; setup_required: boolean; user: Account | null }
+export interface AuthStatus { mode: 'password' | 'none'; setup_required: boolean; user: Account | null; /** Sign in with ICKU is set up on the Worker */ icku?: boolean }
 
 export interface AuthCtx {
   user: Account | null;

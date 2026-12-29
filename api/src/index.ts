@@ -19,8 +19,12 @@ import { analysis } from './routes/analysis';
 import { calls } from './routes/calls';
 import { authRoutes } from './routes/auth_routes';
 import { exportRoutes, requireExportPassword } from './routes/export_auth';
+import { ickuRoutes } from './routes/icku_routes';
 
 const app = new Hono<AppEnv>();
+
+// Sign in with ICKU: /auth/icku and /auth/callback (outside /api: the callback address is the one registered with ICKU)
+app.route('/', ickuRoutes);
 
 app.get('/api/health', (c) => c.json({ ok: true, version: c.env.APP_VERSION ?? 'dev' }));
 
@@ -109,11 +113,11 @@ export function warmUrls(): { core: string[]; more: string[] } {
   const to = ymd(new Date(nowIst.getTime() - 86400 * 1000)); const from = ymd(new Date(nowIst.getTime() - 30 * 86400 * 1000));
   const base = (basis: 'created' | 'touch') => `from=${from}&to=${to}&basis=${basis}&compare=none`;
   const urls = [
-    // Overview is asked for in two halves (part=top / part=rest, 2026-11-26); the top half takes yet_days, the rest half no day count
-    `/api/overview?${base('created')}&part=top&yet_days=5`, `/api/overview?${base('created')}&part=rest`,
+    // Overview is asked for in three parts (part=top / part=rest, 2026-11-26; part=yet = Yet to connect alone, 2026-12-29); only yet takes yet_days
+    `/api/overview?${base('created')}&part=top`, `/api/overview?${base('created')}&part=yet&yet_days=5`, `/api/overview?${base('created')}&part=rest`,
     `/api/converted?${base('created')}&pm=all&part=main`, `/api/converted?${base('created')}&pm=all&part=slow`,
     ...['class_group', 'touch_point', 'source', 'campaign', 'medium'].map((dim) => `/api/filters?${base('created')}&dim=${dim}&limit=5000`),
-    `/api/overview?${base('touch')}&part=top&yet_days=5`, `/api/overview?${base('touch')}&part=rest`,
+    `/api/overview?${base('touch')}&part=top`, `/api/overview?${base('touch')}&part=yet&yet_days=5`, `/api/overview?${base('touch')}&part=rest`,
     `/api/converted?${base('touch')}&pm=all&part=main`, `/api/converted?${base('touch')}&pm=all&part=slow`,
   ];
   // Lead Call Analytics (2026-11-30): a cold Call-basis view takes ~30 s, so its default view (the default effort rule and the Sales team's
@@ -143,7 +147,7 @@ export function warmUrls(): { core: string[]; more: string[] } {
     const [pf, pt] = presetRange(preset, today);
     for (const basis of ['created'] as const) {
       const b = `from=${pf}&to=${pt}&basis=${basis}&compare=none`;
-      more.push(`/api/overview?${b}&part=top&yet_days=5`, `/api/overview?${b}&part=rest`, `/api/converted?${b}&pm=all&part=main`, `/api/converted?${b}&pm=all&part=slow`);
+      more.push(`/api/overview?${b}&part=top`, `/api/overview?${b}&part=yet&yet_days=5`, `/api/overview?${b}&part=rest`, `/api/converted?${b}&pm=all&part=main`, `/api/converted?${b}&pm=all&part=slow`);
     }
   }
   return { core: urls, more };
@@ -185,7 +189,7 @@ export async function warmTargets(env: Env, ctx: FetchCtx): Promise<{ url: strin
       if (!p) continue;
       const role: WarmRole = r.role === 'bde' ? 'bde' : 'analyst';
       const q = (extra: Record<string, string>) => new URLSearchParams({ ...p, ...extra }).toString();
-      out.push({ url: `/api/overview?${q({ part: 'top', yet_days: '5' })}`, role }, { url: `/api/overview?${q({ part: 'rest' })}`, role }, { url: `/api/converted?${q({ pm: 'all', part: 'main' })}`, role }, { url: `/api/converted?${q({ pm: 'all', part: 'slow' })}`, role });
+      out.push({ url: `/api/overview?${q({ part: 'top' })}`, role }, { url: `/api/overview?${q({ part: 'yet', yet_days: '5' })}`, role }, { url: `/api/overview?${q({ part: 'rest' })}`, role }, { url: `/api/converted?${q({ pm: 'all', part: 'main' })}`, role }, { url: `/api/converted?${q({ pm: 'all', part: 'slow' })}`, role });
     }
   } catch (e) {
     console.error('warm: saved filter sets not read', e instanceof Error ? e.message : e);

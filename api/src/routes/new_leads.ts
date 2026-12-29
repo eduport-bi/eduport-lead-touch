@@ -142,7 +142,11 @@ export function yetRows(sql: Sql, f: Filters, p: Period, days: number): Frag {
   const anchor = touch
     ? sql`GREATEST(CASE WHEN l.created_date BETWEEN ${p.from} AND ${p.to} THEN l.created_date END, ft.last_touch)`
     : sql`l.created_date`;
+  // (2026-12-29) ft is MATERIALIZED: with a campaign filter the planner guessed 1 lead for the lead side and re-ran ft (every touch of the
+  // dates) once per lead in a nested loop. Overview, touch basis, 3 campaigns, 1 Nov - 28 Dec ran past the 100 s limit; computed once, ft is
+  // a few thousand rows. Same rows either way: only when ft is computed changes.
   return sql`
+    ${touch ? sql`WITH ft AS MATERIALIZED (SELECT t.lead_id, max(t.touch_date) AS last_touch FROM analytics.mv_touch_flat t WHERE t.touch_date BETWEEN ${p.from} AND ${p.to}${andTouchMatch(sql, f)} GROUP BY 1)` : sql``}
     SELECT z.lead_id, z.stage, z.elig, z.call, (z.elig AND z.call = 'none') AS yet
     FROM (
       SELECT x.lead_id, x.stage, (x.anchor <= (now() AT TIME ZONE 'Asia/Kolkata')::date - ${days}::int) AS elig,
@@ -151,7 +155,7 @@ export function yetRows(sql: Sql, f: Filters, p: Period, days: number): Frag {
                   ELSE 'none' END AS call
       FROM (SELECT l.lead_id, l.lead_stage AS stage, ${anchor} AS anchor, CASE WHEN l.phone_valid THEN l.phone_key END AS phone_key
             FROM analytics.mv_lead_lite l
-            ${touch ? sql`LEFT JOIN (SELECT t.lead_id, max(t.touch_date) AS last_touch FROM analytics.mv_touch_flat t WHERE t.touch_date BETWEEN ${p.from} AND ${p.to}${andTouchMatch(sql, f)} GROUP BY 1) ft ON ft.lead_id = l.lead_id` : sql``}
+            ${touch ? sql`LEFT JOIN ft ON ft.lead_id = l.lead_id` : sql``}
             WHERE ${newLeadWhere(sql, f, p, touch ? { scope: 'union' } : {})}) x
       LEFT JOIN analytics.mv_phone_call_hist cz ON cz.phone_key = x.phone_key) z`;
 }

@@ -5,6 +5,7 @@ import type { AppEnv } from '../env';
 import { getSql, release, withSql } from '../db';
 import { hashPassword, verifyPassword, passwordProblem, sha256Hex } from '../password';
 import { COOKIE, endSession, forgetAll, forgetSession, requireAdmin, startSession, type Account } from '../auth';
+import { ickuSettings, normalizeEp } from '../icku';
 import { accountMail, mailConfigured, mailFrom, mailTransport, sendMail } from '../email';
 
 /**
@@ -22,8 +23,15 @@ const MAX_FAILS = 8; const LOCK_MIN = 15;
 const email = z.string().trim().toLowerCase().email().max(200);
 const Login = z.object({ email, password: z.string().min(1).max(128) });
 const Setup = z.object({ email, name: z.string().trim().max(120).default(''), password: z.string() });
-const NewUser = z.object({ email, name: z.string().trim().max(120).default(''), role: z.enum(['admin', 'user', 'bde']), password: z.string(), send_email: z.boolean().default(false) });
-const Patch = z.object({ name: z.string().trim().max(120).optional(), role: z.enum(['admin', 'user', 'bde']).optional(), is_active: z.boolean().optional() });
+// EP number for Sign in with ICKU: '' or null = none; anything else must read as EP + digits (stored as EP1042)
+const epField = z.union([z.string(), z.null()]).optional().transform((v, ctx) => {
+  if (v === undefined) return undefined;
+  if (v === null || v.trim() === '') return null;
+  const ep = normalizeEp(v); if (!ep) { ctx.addIssue({ code: z.ZodIssueCode.custom, message: 'EP number must look like EP1042' }); return z.NEVER; }
+  return ep;
+});
+const NewUser = z.object({ email, name: z.string().trim().max(120).default(''), role: z.enum(['admin', 'user', 'bde']), password: z.string(), send_email: z.boolean().default(false), employee_number: epField });
+const Patch = z.object({ name: z.string().trim().max(120).optional(), role: z.enum(['admin', 'user', 'bde']).optional(), is_active: z.boolean().optional(), employee_number: epField });
 const SetPw = z.object({ password: z.string(), send_email: z.boolean().default(false) });
 const ChangePw = z.object({ current: z.string(), password: z.string() });
 const SavedFilter = z.object({ query: z.string().max(4000) });
@@ -52,7 +60,7 @@ authRoutes.get('/auth/status', async (c) => {
                                           WHERE s.token_hash = ${tokenHash} AND s.expires_at > now() AND u.is_active`;
       if (rows[0]) user = publicUser(rows[0]);
     }
-    return { mode: 'password' as const, setup_required: n === 0, user };
+    return { mode: 'password' as const, setup_required: n === 0, user, icku: ickuSettings(c.env, new URL(c.req.url).origin) !== null };
   });
   return c.json({ data });
 });
@@ -245,7 +253,7 @@ async function mailPassword(c: { env: Parameters<typeof sendMail>[0]; req: { url
   return r.ok ? { email_sent: true } : { email_sent: false, email_error: r.error };
 }
 
-const USER_COLS = (sql: ReturnType<typeof getSql>) => sql`u.id::int AS id, u.email, u.name, u.role, u.is_active, u.last_login_at::text, u.password_set_at::text, u.created_at::text, u.created_by, u.locked_until::text,
+const USER_COLS = (sql: ReturnType<typeof getSql>) => sql`u.id::int AS id, u.email, u.name, u.role, u.is_active, u.last_login_at::text, u.password_set_at::text, u.created_at::text, u.created_by, u.locked_until::text, u.employee_number,
   (SELECT count(*)::int FROM app_auth.sessions s WHERE s.user_id = u.id AND s.expires_at > now()) AS active_sessions`;
 
 admin.get('/auth/users', async (c) => {
@@ -264,7 +272,8 @@ admin.post('/auth/users', async (c) => {
   try {
     const [dup] = await sql`SELECT 1 FROM app_auth.users WHERE lower(email) = ${b.email} AND created_at <= now()`;
     if (dup) return c.json({ error: { code: 'conflict', message: 'An account with this e-mail already exists' } }, 409);
-    const [u] = await sql`INSERT INTO app_auth.users (email, name, role, password_hash, created_by) VALUES (${b.email}, ${b.name || b.email.split('@')[0]!}, ${b.role}, ${await hashPassword(b.password)}, ${me.email}) RETURNING id::int AS id, email, name, role, is_active`;
+    if (b.employee_number) { const [epDup] = await sql`SELECT email FROM app_auth.users WHERE employee_number = ${b.employee_number} AND created_at <= now()`; if (epDup) return c.json({ error: { code: 'conflict', message: `EP number ${b.employee_number} is already on ${epDup.email as string}` } }, 409); }
+    const [u] = await sql`INSERT INTO app_auth.users (email, name, role, password_hash, created_by, employee_number) VALUES (${b.email}, ${b.name || b.email.split('@')[0]!}, ${b.role}, ${await hashPassword(b.password)}, ${me.email}, ${b.employee_number ?? null}) RETURNING id::int AS id, email, name, role, is_active, employee_number`;
     const mail = b.send_email ? await mailPassword(c, { to: b.email, name: b.name ?? '', password: b.password, kind: 'new', by: me.name || me.email }) : { email_sent: false };
     await sql`INSERT INTO app_auth.audit (actor, action, target, detail) VALUES (${me.email}, 'create_user', ${b.email}, ${`role=${b.role}${b.send_email ? (mail.email_sent ? ' · password e-mailed' : ` · e-mail failed: ${mail.email_error}`) : ''}`})`;
     return c.json({ data: { user: u, ...mail } }, 201);
@@ -289,8 +298,10 @@ admin.patch('/auth/users/:id', async (c) => {
   const sql = getSql(c.env);
   try {
     const g = await guardLastAdmin(sql, id, b); if (g) return bad(c, g);
-    const [u] = await sql`UPDATE app_auth.users SET name = COALESCE(${b.name ?? null}, name), role = COALESCE(${b.role ?? null}, role), is_active = COALESCE(${b.is_active ?? null}, is_active), updated_at = now()
-                          WHERE id = ${id} RETURNING id::int AS id, email, name, role, is_active`;
+    if (b.employee_number) { const [epDup] = await sql`SELECT email FROM app_auth.users WHERE employee_number = ${b.employee_number} AND id <> ${id} AND created_at <= now()`; if (epDup) return c.json({ error: { code: 'conflict', message: `EP number ${b.employee_number} is already on ${epDup.email as string}` } }, 409); }
+    const [u] = await sql`UPDATE app_auth.users SET name = COALESCE(${b.name ?? null}, name), role = COALESCE(${b.role ?? null}, role), is_active = COALESCE(${b.is_active ?? null}, is_active),
+                          employee_number = ${b.employee_number === undefined ? sql`employee_number` : b.employee_number}, updated_at = now()
+                          WHERE id = ${id} RETURNING id::int AS id, email, name, role, is_active, employee_number`;
     if (!u) return c.json({ error: { code: 'not_found', message: 'No such account' } }, 404);
     if (b.is_active === false) await sql`DELETE FROM app_auth.sessions WHERE user_id = ${id}`;
     await sql`INSERT INTO app_auth.audit (actor, action, target, detail) VALUES (${me.email}, 'update_user', ${u.email as string}, ${JSON.stringify(b)})`;

@@ -27,7 +27,7 @@ enabled = true
 directory = "../web/dist"
 binding = "ASSETS"
 not_found_handling = "single-page-application"
-run_worker_first = ["/api/*"]
+run_worker_first = ["/api/*", "/auth/*"]   # /auth/*: Sign in with ICKU (/auth/icku, /auth/callback)
 
 # --- Database ------------------------------------------------------------------
 # Set once as a Worker secret (never in this file):
@@ -68,5 +68,8 @@ EXPORT_ROW_CAP = "50000"
 SMTP_HOST = "smtp.gmail.com"
 SMTP_PORT = "465"
 MAIL_FROM_NAME = "Eduport Lead Touch"
+# Sign in with ICKU (2026-12-29): the login page offers it once BOTH secrets are set: npx wrangler secret put ICKU_CLIENT_ID and
+# npx wrangler secret put ICKU_CLIENT_SECRET. Deleting either turns it off again (password sign-in is never affected).
+APP_URL = "https://leadtouch.eduportbi.workers.dev"           # the address registered with ICKU; callback = APP_URL + /auth/callback
 
 # Local dev overrides live in .dev.vars (git-ignored), e.g. AUTH_MODE=dev, DATABASE_URL=...

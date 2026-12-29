@@ -86,7 +86,9 @@ export async function handle<T>(c: Context<AppEnv>, fn: (x: Ctx) => Promise<T>, 
     const t0 = Date.now();
     const data = await withSql(c.env, c.executionCtx, (sql) => fn({ sql, f, periods, q, role: user.role }));
     const body = JSON.stringify({ data, meta: { period: periods.current, previous: periods.previous, basis: f.basis, tookMs: Date.now() - t0, cachedAt: key ? new Date().toISOString() : undefined, build: key ? build : undefined } });
-    if (key) cachePut(c.env, c.executionCtx, key, version !== null ? packAnswer(version, body) : body, ttl);
+    // an answer with failed cards (timedAll partial) is shown but never stored: the next visit tries those cards again
+    const incomplete = ((data as { failed?: unknown[] } | null)?.failed?.length ?? 0) > 0;
+    if (key && !incomplete) cachePut(c.env, c.executionCtx, key, version !== null ? packAnswer(version, body) : body, ttl);
     return { body, tag: key ? 'miss' : 'bypass' };
   })();
   if (key) { inflight.set(key, work); const done = work.catch(() => undefined).finally(() => { if (inflight.get(key) === work) inflight.delete(key); }); c.executionCtx.waitUntil(done); }
@@ -114,7 +116,10 @@ const HEAVY = ['fees', 'conv_ay', 'leads_union', 'ic_course', 'tat', 'stage_reac
  * Worker logs); when one fails, every duration is attached to the error as queryTimes so the 500 response names the statement that
  * hit the timeout instead of just "internal error".
  */
-export async function timedAll<T extends readonly unknown[] | []>(names: readonly string[], qs: T, limit = FANOUT_LIMIT): Promise<{ -readonly [P in keyof T]: Awaited<T[P]> }> {
+export async function timedAll<T extends readonly unknown[] | []>(names: readonly string[], qs: T, limit = FANOUT_LIMIT,
+  /** (2026-12-29) partial answers: a failed statement whose name is not in `required` answers [] and its name is pushed to `failed`,
+   *  so one slow card no longer takes the whole page down with it (the user: "show the cards that load"). */
+  partial?: { required: readonly string[]; failed: string[] }): Promise<{ -readonly [P in keyof T]: Awaited<T[P]> }> {
   const seq = (globalThis as { __seqTiming?: boolean }).__seqTiming === true; if (seq) limit = 1;
   const t0 = Date.now(); const times: Record<string, number> = {}; const own: Record<string, number> = {};
   const rank = (i: number) => { const k = HEAVY.indexOf(names[i] ?? ''); return k < 0 ? HEAVY.length : k; };
@@ -135,6 +140,13 @@ export async function timedAll<T extends readonly unknown[] | []>(names: readonl
   if (seq) { const g = globalThis as { __seqLog?: unknown[] }; (g.__seqLog ??= []).push({ total: Date.now() - t0, ...Object.fromEntries(Object.entries(own).sort((x, y) => y[1] - x[1])) }); }
   // one line per fan-out whenever it was slow (any statement over 2 s): every duration, slowest first, so the Worker log shows where the time went
   if (Object.values(times).some((ms) => ms > 2000)) console.log('slow queries', JSON.stringify(Object.fromEntries(Object.entries(times).sort((x, y) => y[1] - x[1]))));
+  if (partial) settled.forEach((r, i) => {
+    const name = names[i] ?? String(i);
+    if (r.status === 'rejected' && !partial.required.includes(name)) {
+      console.log('statement failed, answered without it', name, String((r.reason as Error)?.message ?? r.reason));
+      partial.failed.push(name); settled[i] = { status: 'fulfilled', value: [] };
+    }
+  });
   const failed = settled.find((r): r is PromiseRejectedResult => r.status === 'rejected');
   if (failed) { const e = failed.reason as { queryTimes?: Record<string, number> }; if (e && typeof e === 'object') e.queryTimes = times; throw failed.reason; }
   return settled.map((r) => (r as PromiseFulfilledResult<unknown>).value) as unknown as { -readonly [P in keyof T]: Awaited<T[P]> };

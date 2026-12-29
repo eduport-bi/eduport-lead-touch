@@ -1,7 +1,7 @@
 import { Hono } from 'hono';
 import type { Sql } from 'postgres';
 import type { AppEnv } from '../env';
-import { handle, pct, timedAll } from '../http';
+import { FANOUT_LIMIT, handle, pct, timedAll } from '../http';
 import { LIST_KEYS, paymentPeriod, icCourseExpr, icCourseIn, boughtBases, classPaid, classPopulation, classMatchKeep, foundationCond, type Filters, type Frag, type Period } from '../filters';
 import { newLeadWhere, yetRows, andTouchMatch } from './new_leads';
 
@@ -163,6 +163,18 @@ async function byDim(sql: Sql, w: Frag, col: string, conv: Frag, convFirst: Frag
   return rows.map((r) => ({ ...r, conv_rate: pct(r.converted, r.leads) }));
 }
 
+/** The Yet to connect help text (top answer's definitions and the part=yet answer) */
+const yetDef = (f: Filters, yetDays: number) => `Yet to connect = leads in Total leads with no connected Sales call in Callyzer since they were created${f.basis === 'created' ? '' : ', or since their last touch in the dates if that is later'}${yetDays ? `, ${yetDays} or more days ago` : ''}. Total = Not called + Dialed, not connected. Not called = no outgoing call. Dialed, not connected = outgoing calls, none connected. Each bar is split by current stage: New, Revised (any other stage), Converted. Callyzer history starts 16 Oct 2026.`;
+
+/** Yet to connect by current LM stage (the Overview card; part=yet, or inside the full answer) */
+function yetByStage(sql: Sql, f: Filters, p: Period, yetDays: number) {
+  return sql<{ stage: string; leads: number; revised: number; connected: number; dialed: number }[]>`
+        SELECT COALESCE(y.stage, '(blank)') AS stage, count(*) FILTER (WHERE y.elig)::int AS leads, count(*) FILTER (WHERE y.yet)::int AS revised,
+               count(*) FILTER (WHERE y.elig AND y.call = 'connected')::int AS connected, count(*) FILTER (WHERE y.elig AND y.call = 'dialed')::int AS dialed
+        FROM (${yetRows(sql, f, p, yetDays)}) y
+        GROUP BY 1 ORDER BY revised DESC, leads DESC`;
+}
+
 /** Dimension columns of the Overview cards (one GROUPING SETS statement when they share the main WHERE) */
 const CARD_DIMS = ['touch_point', 'class_raw', 'lm_reason', 'lead_source'] as const;
 type CardDim = (typeof CARD_DIMS)[number];
@@ -273,8 +285,10 @@ overview.get('/overview', (c) =>
     // Salesforce call and interested-course tables twice (~0.7 GB). No part = everything (exports, older pages).
     const U_TOP = ['lead_stage', 'ic_status', 'stage_conv'];
     const U_REST = ['class_raw', 'lm_reason', 'lead_source', 'call_reason', 'ic_course', 'no_touch'];
-    const part = q.part === 'top' || q.part === 'rest' ? q.part : null;
-    const uWanted = part === 'top' ? U_TOP : part === 'rest' ? U_REST : [...U_TOP, ...U_REST];
+    // (2026-12-29) part=yet = the Yet to connect card alone, asked for in parallel with top: it is the slowest statement of the first screen
+    // and the other cards no longer wait for it (the user: "let it take its time but at least show the cards that load")
+    const part = q.part === 'top' || q.part === 'rest' || q.part === 'yet' ? q.part : null;
+    const uWanted = part === 'top' ? U_TOP : part === 'rest' ? U_REST : part === 'yet' ? [] : [...U_TOP, ...U_REST];
     type URowT = { dim: string; key: string; leads: number; converted: number; converted_first: number; ics: number };
     // every branch names its columns: a branch can run alone (a filtered dim), and a UNION takes the names from its first branch
     const untouchedDims = (skip?: string, only: readonly string[] = uWanted): Promise<URowT[]> => {
@@ -326,11 +340,15 @@ overview.get('/overview', (c) =>
     const staleDays = Math.max(1, Math.min(365, Number.parseInt(q.stale_days ?? '5', 10) || 5));
     // Yet to connect: only leads whose touch is at least this many days old (2026-11-27; 0 = every lead)
     const yetDays = Math.max(0, Math.min(365, Number.parseInt(q.yet_days ?? '5', 10) || 0));
+    if (part === 'yet') {
+      const [yetBy] = await timedAll(['revised_new'], [yetByStage(sql, f, periods.current, yetDays)]);
+      return { period: periods.current, basis: f.basis === 'created' ? 'created' : 'touch', part, yet_new: yetBy.reduce((a, r) => a + r.revised, 0), yet_new_by: yetBy, yet_days: yetDays, definition: yetDef(f, yetDays) };
+    }
     // part=top | rest (2026-11-26): the page asks for the first screen (tiles, Yet to connect, the two funnels) and the cards further down
     // separately, the lower part only when it is scrolled near, so the first screen does not queue behind 12 statements nobody looks at yet.
     // No part = everything (older pages, exports). The never-touched lead rows (untouched_dims) feed both halves, so both run them.
     const REST = new Set(['stale', 'touch_point', 'lead_source', 'class_raw', 'call_reason', 'medium', 'campaign', 'staff', 'daily', 'lm_reason', 'tat', 'last_touch', 'ic_course']);
-    const want = (n: string) => !part || n === 'untouched_dims' || (part === 'rest') === REST.has(n);
+    const want = (n: string) => !part || n === 'untouched_dims' || (n === 'revised_new' ? false : (part === 'rest') === REST.has(n));
     const none = (): Promise<never[]> => Promise.resolve([]);
     // cards: one grouping-sets scan for every dim without its own filter; a filtered dim keeps its separate statement (its WHERE skips that filter)
     const sharedDims = CARD_DIMS.filter((d) => !f[d]?.length);
@@ -363,6 +381,9 @@ overview.get('/overview', (c) =>
     const ftShared = () => (ftMemo ??= firstTouchDims(w, FT_DIMS.filter((d) => !f[d]?.length)));
     const ftCard = (d: FtDim): Promise<DimRow[]> => (f[d]?.length ? firstTouchDims(wx(d), [d]) : ftShared())
       .then((rows) => rows.filter((r) => r.dim === d).map(({ dim: _dim, ...r }) => ({ ...r, conv_rate: pct(r.converted, r.leads) })).sort((a, b) => b.leads - a.leads));
+    // (2026-12-29) a card statement that fails or times out answers empty and is listed in `failed`; the page shows the other cards and
+    // offers a retry on that one. The tiles' statements stay required: a tile is never shown with a missing part.
+    const partial = { required: ['kpis', 'new_leads', 'leads_union', 'conv_untouched', 'untouched_dims'], failed: [] as string[] };
     const QN = ['kpis', 'stale', 'avg_window', 'avg_alltime', 'stages', 'ic_status', 'touch_point', 'lead_source', 'class_raw', 'call_reason', 'medium', 'campaign', 'staff', 'daily', 'stage_react', 'lm_reason', 'new_leads', 'revised_new', 'tat', 'leads_union', 'fees', 'ic_course', 'conv_ay', 'conv_untouched', 'untouched_dims', 'last_touch'];
     const [[k], [stale], [avgWin], [avgAll], stages, icStatus, touchPoint, leadSource, classRaw, reason, medium, campaign, staff, daily, reactRows, lmReason, [newLeads], revisedNew, tatRows, [leadsUnion], [fees], icCourse, convAy, [convU], uRows, lastTouch] = await timedAll(QN, [
       want('kpis') ? sql<{ touches: number; leads: number; converted: number; converted_first: number; converted_before: number; sf_converted: number; stage_conv_total: number; stage_conv_unpaid: number; paid_other_stage: number; touches_of_converted: number }[]>`
@@ -449,11 +470,7 @@ overview.get('/overview', (c) =>
       // Leads in New are "already New", Converted leads their own split, the others "revised to New" (parked in a stage, touched again, nobody contacted them).
       // Yet to connect (2026-11-27): every lead of Total leads, by current LM stage; revised = nobody contacted it since whatever brought it
       // into the window (creation day, or its first touch in the window for an older lead on the touch-date basis), see yetToConnect
-      want('revised_new') ? sql<{ stage: string; leads: number; revised: number }[]>`
-        SELECT COALESCE(y.stage, '(blank)') AS stage, count(*) FILTER (WHERE y.elig)::int AS leads, count(*) FILTER (WHERE y.yet)::int AS revised,
-               count(*) FILTER (WHERE y.elig AND y.call = 'connected')::int AS connected, count(*) FILTER (WHERE y.elig AND y.call = 'dialed')::int AS dialed
-        FROM (${yetRows(sql, f, periods.current, yetDays)}) y
-        GROUP BY 1 ORDER BY revised DESC, leads DESC` : none(),
+      want('revised_new') ? yetByStage(sql, f, periods.current, yetDays) : none(),
       // Turnaround time of the converted leads in the selection: lead created -> first valid payment day, and latest touch on/before that day -> payment day
       want('tat') ? sql<{ kind: string; key: string; leads: number; avg_days: number | null; median_days: number | null }[]>`
         WITH c AS (
@@ -560,7 +577,7 @@ overview.get('/overview', (c) =>
         SELECT CASE WHEN a.nc THEN '(no touch)' ELSE COALESCE(p.touch_point, '(null)') END AS key, count(*)::int AS touches, count(*)::int AS leads,
                count(*) FILTER (WHERE a.c)::int AS converted, count(*) FILTER (WHERE a.cf)::int AS converted_first
         FROM pick p JOIN a ON a.lead_id = p.lead_id GROUP BY 1` : none(),
-    ]);
+    ], FANOUT_LIMIT, partial);
     const tatShape = (kind: 'created' | 'touch' | 'activity') => shapeTat(tatRows, kind);
     // Total leads: lead-created basis = leads created in the window (touched or not); touch-date basis = created in the window OR touched in it
     // fold the never-touched leads into the lead-level cards: keys matched as text, a value only they have becomes a new row
@@ -603,7 +620,7 @@ overview.get('/overview', (c) =>
         leads_basis: f.basis === 'created' ? 'Dates = lead created date.' : 'Dates = touch date.',
         converted_first: 'Leads whose first payment came on or after a touch, and inside the window. Never-touched leads count when they paid after the lead was created ("no touch" split).',
         sf_converted: 'Touched leads marked Converted in Salesforce (reference only).',
-        yet_new: `Yet to connect = leads in Total leads with no connected Sales call in Callyzer since they were created${f.basis === 'created' ? '' : ', or since their last touch in the dates if that is later'}${yetDays ? `, ${yetDays} or more days ago` : ''}. Total = Not called + Dialed, not connected. Not called = no outgoing call. Dialed, not connected = outgoing calls, none connected. Each bar is split by current stage: New, Revised (any other stage), Converted. Callyzer history starts 16 Oct 2026.`,
+        yet_new: yetDef(f, yetDays),
         stage_react: 'Lost = Not Willing Now, Disqualified or P2 Completed. Counts the lost leads that got a new touch after entering that stage. "Of N lost leads" = those three stages in the LM funnel.',
         stage_conv_unpaid: 'Leads in stage Converted with no valid payment.',
         paid_other_stage: 'Leads that paid but are not in stage Converted.',
@@ -622,7 +639,7 @@ overview.get('/overview', (c) =>
         dim_converted: 'Converted = leads with a touch of that value that paid. A lead can appear in several rows. An Eduport App touch within 5 days after an outgoing Sales call got through does not count.',
     });
     if (part === 'rest') return {
-      period: periods.current, payment_period: pp, basis: f.basis === 'created' ? 'created' : 'touch', part,
+      period: periods.current, payment_period: pp, basis: f.basis === 'created' ? 'created' : 'touch', part, failed: partial.failed,
       kpis: {
         stale_new: stale?.stale_new ?? 0, stale_new_untouched: stale?.stale_new_untouched ?? 0, new_total: stale?.new_total ?? 0, stale_days: staleDays,
         stale_nc: stale?.stale_nc ?? 0, stale_nc_untouched: stale?.stale_nc_untouched ?? 0, nc_total: stale?.nc_total ?? 0,
@@ -633,7 +650,7 @@ overview.get('/overview', (c) =>
     };
     const leadsAll = f.basis === 'created' ? (newLeads?.new_leads ?? k.leads) : (leadsUnion?.n ?? k.leads);
     return {
-      period: periods.current, payment_period: pp, basis: f.basis === 'created' ? 'created' : 'touch',
+      period: periods.current, payment_period: pp, basis: f.basis === 'created' ? 'created' : 'touch', failed: partial.failed,
       kpis: {
         ...k,
         // Lead-created basis: Total leads = leads created in the window (touched or not) + leads touched in the window; New leads = the created ones.

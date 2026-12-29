@@ -30,7 +30,7 @@ export function AuthGate({ children }: { children: ReactNode }) {
   if (status === null) return <Center><div className="py-6 text-center text-sm text-ink-3">Loading…</div></Center>;
   if (status === 'error') return <Center><div className="text-sm font-semibold">Cannot Reach the Server</div><p className="mt-1 text-xs text-ink-3">Check the connection and reload the page.</p><button className="btn btn-primary mt-4" onClick={refresh}>Retry</button></Center>;
   if (status.mode === 'password' && status.setup_required) return <Setup onDone={signedIn} />;
-  if (status.mode === 'password' && !status.user) return <Login onDone={signedIn} />;
+  if (status.mode === 'password' && !status.user) return <Login onDone={signedIn} icku={!!status.icku} />;
   return <AuthContext.Provider value={{ user: status.user, mode: status.mode, refresh, logout }}>{children}</AuthContext.Provider>;
 }
 
@@ -48,7 +48,20 @@ function Center({ children }: { children: ReactNode }) {
   );
 }
 
-function Login({ onDone }: { onDone: (u: Account) => void }) {
+// why an ICKU sign-in came back to the login page (/auth/callback adds ?signin=<code>)
+const ICKU_MSG: Record<string, string> = {
+  icku_no_account: 'Your EP number is not on any account here. Ask an admin to add it on the Access page.',
+  icku_disabled: 'Your account is disabled. Ask an admin.',
+  icku_no_ep: 'ICKU sent no EP number for you. Ask the ICKU admins.',
+  icku_expired: 'The sign-in took too long. Try again.',
+  icku_failed: 'Sign-in with ICKU did not complete. Try again.',
+  icku_down: 'ICKU did not answer. Try again, or use your password.',
+  icku_off: 'Sign-in with ICKU is not switched on yet. Use your password.',
+};
+
+function Login({ onDone, icku }: { onDone: (u: Account) => void; icku: boolean }) {
+  // read once, then drop it from the address bar so a reload does not show it again
+  const [ickuErr] = useState(() => { const v = new URLSearchParams(window.location.search).get('signin'); if (v) { const u = new URL(window.location.href); u.searchParams.delete('signin'); window.history.replaceState(null, '', u.pathname + u.search + u.hash); } return v ? ICKU_MSG[v] ?? ICKU_MSG.icku_failed! : null; });
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [busy, setBusy] = useState(false);
@@ -60,12 +73,18 @@ function Login({ onDone }: { onDone: (u: Account) => void }) {
   };
   return (
     <Center>
-      <div className="mb-4"><div className="text-sm font-semibold">Sign In</div><div className="text-xs text-ink-3">Use the e-mail and password your admin gave you</div></div>
+      <div className="mb-4"><div className="text-sm font-semibold">Sign In</div><div className="text-xs text-ink-3">{icku ? 'Use your ICKU account, or the e-mail and password your admin gave you' : 'Use the e-mail and password your admin gave you'}</div></div>
+      {ickuErr && <div className="mb-3 rounded-lg border border-red-200 bg-red-50 px-2.5 py-1.5 text-xs text-red-700 dark:border-red-900 dark:bg-red-950 dark:text-red-300">{ickuErr}</div>}
+      {icku && <>
+        {/* a full-page visit, not a fetch: ICKU's sign-in page opens, then /auth/callback brings the person back signed in */}
+        <a className="btn btn-primary w-full justify-center py-1.5" href="/auth/icku">Sign in with ICKU</a>
+        <div className="my-3 flex items-center gap-2 text-[11px] text-ink-3"><span className="h-px flex-1 bg-line" />or with a password<span className="h-px flex-1 bg-line" /></div>
+      </>}
       <form className="space-y-3" onSubmit={submit}>
         <label className="block text-[11px] font-medium text-ink-3">E-mail<input className="input mt-1 w-full" type="email" required autoFocus value={email} onChange={(e) => setEmail(e.target.value)} autoComplete="username" placeholder="you@eduport.ai" /></label>
         <label className="block text-[11px] font-medium text-ink-3">Password<input className="input mt-1 w-full" type="password" required value={password} onChange={(e) => setPassword(e.target.value)} autoComplete="current-password" /></label>
         {err && <div className="rounded-lg border border-red-200 bg-red-50 px-2.5 py-1.5 text-xs text-red-700 dark:border-red-900 dark:bg-red-950 dark:text-red-300">{err}</div>}
-        <button className="btn btn-primary w-full justify-center py-1.5" disabled={busy}>{busy ? 'Signing in…' : 'Sign in'}</button>
+        <button className={`btn w-full justify-center py-1.5 ${icku ? '' : 'btn-primary'}`} disabled={busy}>{busy ? 'Signing in…' : 'Sign in'}</button>
       </form>
       <p className="mt-4 text-[11px] text-ink-3">Forgot the password? Ask an admin to set a new one on the Access page.</p>
     </Center>

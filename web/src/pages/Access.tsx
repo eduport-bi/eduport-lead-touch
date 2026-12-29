@@ -4,7 +4,7 @@ import { fmtDateTime } from '../lib/format';
 import { authCall, generatePassword, useAuth, ROLE_LABEL, ROLE_DESC, type AccountRole } from '../lib/auth';
 import { Icon, PageHeader } from '../components/ui';
 
-interface Row { id: number; email: string; name: string; role: AccountRole; is_active: boolean; last_login_at: string | null; password_set_at: string; created_at: string; created_by: string | null; locked_until: string | null; active_sessions: number }
+interface Row { id: number; email: string; name: string; role: AccountRole; is_active: boolean; last_login_at: string | null; password_set_at: string; created_at: string; created_by: string | null; locked_until: string | null; active_sessions: number; employee_number: string | null }
 interface Audit { at: string; actor: string; action: string; target: string | null; detail: string | null }
 
 /** Admin-only: create accounts, set passwords, promote to admin, disable or delete. */
@@ -36,7 +36,7 @@ export default function Access() {
   if (me?.role !== 'admin') return <Navigate to="/" replace />;
 
   const act = async (fn: () => Promise<unknown>) => { try { await fn(); await load(); } catch (e) { alert((e as Error).message); } };
-  const patch = (row: Row, body: Partial<Pick<Row, 'role' | 'is_active' | 'name'>>) => act(() => authCall(`/auth/users/${row.id}`, { method: 'PATCH', body }));
+  const patch = (row: Row, body: Partial<Pick<Row, 'role' | 'is_active' | 'name' | 'employee_number'>>) => act(() => authCall(`/auth/users/${row.id}`, { method: 'PATCH', body }));
   const remove = (row: Row) => { if (confirm(`Delete the account ${row.email}? They will be signed out immediately.`)) act(() => authCall(`/auth/users/${row.id}`, { method: 'DELETE' })); };
 
   const shown = (rows ?? []).filter((r) => !q || `${r.email} ${r.name}`.toLowerCase().includes(q.toLowerCase()));
@@ -64,10 +64,10 @@ export default function Access() {
         {err && <div className="mb-2 text-xs text-red-600">{err}</div>}
         <div className="overflow-x-auto">
           <table className="w-full text-xs">
-            <thead><tr>{['Name', 'E-mail', 'Role', 'Status', 'Last sign-in', 'Password set', 'Created', ''].map((h) => <th key={h} className="th">{h}</th>)}</tr></thead>
+            <thead><tr>{['Name', 'E-mail', 'EP number', 'Role', 'Status', 'Last sign-in', 'Password set', 'Created', ''].map((h) => <th key={h} className="th">{h}</th>)}</tr></thead>
             <tbody>
-              {rows === null && <tr><td className="td text-ink-3" colSpan={8}>Loading…</td></tr>}
-              {rows !== null && shown.length === 0 && <tr><td className="td text-ink-3" colSpan={8}>No accounts</td></tr>}
+              {rows === null && <tr><td className="td text-ink-3" colSpan={9}>Loading…</td></tr>}
+              {rows !== null && shown.length === 0 && <tr><td className="td text-ink-3" colSpan={9}>No accounts</td></tr>}
               {shown.map((r) => {
                 const isMe = r.id === me.id;
                 const locked = r.locked_until && new Date(r.locked_until).getTime() > Date.now();
@@ -75,6 +75,7 @@ export default function Access() {
                   <tr key={r.id} className={!r.is_active ? 'opacity-60' : ''}>
                     <td className="td font-medium">{r.name || '–'}{isMe && <span className="ml-1.5 rounded bg-accent/10 px-1 text-[10px] text-accent">you</span>}</td>
                     <td className="td">{r.email}</td>
+                    <td className="td"><EpCell value={r.employee_number} onSave={(v) => patch(r, { employee_number: v })} /></td>
                     <td className="td"><span className={`chip ${r.role === 'admin' ? 'border-accent/40 text-accent' : ''}`} title={ROLE_DESC[r.role]}>{ROLE_LABEL[r.role]}</span></td>
                     <td className="td">{!r.is_active ? <span className="text-red-600">Disabled</span> : locked ? <span className="text-amber-600" title={`Locked until ${fmtDateTime(r.locked_until)}`}>Locked</span> : <span className="text-emerald-600">Active</span>}{r.active_sessions > 0 && r.is_active && <span className="ml-1 text-ink-3">· {r.active_sessions} device{r.active_sessions > 1 ? 's' : ''}</span>}</td>
                     <td className="td text-ink-2">{fmtDateTime(r.last_login_at)}</td>
@@ -194,12 +195,13 @@ function MailOption({ mail, checked, onChange, who }: { mail: MailInfo; checked:
 
 function NewAccount({ mail, onClose, onDone }: { mail: MailInfo; onClose: () => void; onDone: (email: string, r: MailResult, wanted: boolean) => void }) {
   const [email, setEmail] = useState(''); const [name, setName] = useState(''); const [role, setRole] = useState<AccountRole>('user'); const [password, setPassword] = useState(generatePassword());
+  const [ep, setEp] = useState('');
   const [sendEmail, setSendEmail] = useState(true);
   const [busy, setBusy] = useState(false); const [err, setErr] = useState<string | null>(null);
   const wanted = sendEmail && !!mail?.configured;
   const submit = async (e: React.FormEvent) => {
     e.preventDefault(); setBusy(true); setErr(null);
-    try { const r = await authCall<MailResult>('/auth/users', { body: { email, name, role, password, send_email: wanted } }); onDone(email, r, wanted); }
+    try { const r = await authCall<MailResult>('/auth/users', { body: { email, name, role, password, send_email: wanted, employee_number: ep.trim() || null } }); onDone(email, r, wanted); }
     catch (x) {
       // the first try may have been created even though its response was lost; treat a duplicate as done
       const e = x as { status?: number; retried?: boolean };
@@ -212,6 +214,7 @@ function NewAccount({ mail, onClose, onDone }: { mail: MailInfo; onClose: () => 
       <form className="space-y-3" onSubmit={submit}>
         <label className="block text-[11px] font-medium text-ink-3">E-mail<input className="input mt-1 w-full" type="email" required autoFocus value={email} onChange={(e) => setEmail(e.target.value)} placeholder="name@eduport.ai" /></label>
         <label className="block text-[11px] font-medium text-ink-3">Name<input className="input mt-1 w-full" value={name} onChange={(e) => setName(e.target.value)} /></label>
+        <label className="block text-[11px] font-medium text-ink-3">EP number <span className="font-normal">(for Sign in with ICKU, optional)</span><input className="input mt-1 w-full" value={ep} onChange={(e) => setEp(e.target.value)} placeholder="EP1042" /></label>
         <div className="text-[11px] font-medium text-ink-3">Role
           <div className="mt-1 flex gap-2">
             {(['user', 'bde', 'admin'] as const).map((r) => <label key={r} className={`flex flex-1 cursor-pointer items-start gap-2 rounded-lg border p-2 ${role === r ? 'border-accent bg-accent/5' : 'border-line'}`}><input type="radio" className="mt-0.5" checked={role === r} onChange={() => setRole(r)} /><span><b className="text-ink">{ROLE_LABEL[r]}</b><br /><span className="text-ink-3">{ROLE_DESC[r]}</span></span></label>)}
@@ -263,4 +266,13 @@ function SetPassword({ row, self, mail, onClose, onDone }: { row: Row; self: boo
       </form>
     </Modal>
   );
+}
+
+/** EP number of an account (Sign in with ICKU, 2026-12-29): click to edit, Enter or leaving the box saves, empty = no ICKU sign-in */
+function EpCell({ value, onSave }: { value: string | null; onSave: (v: string | null) => void }) {
+  const [edit, setEdit] = useState(false); const [v, setV] = useState(value ?? '');
+  useEffect(() => { setV(value ?? ''); }, [value]);
+  const save = () => { setEdit(false); const t = v.trim().toUpperCase(); if (t !== (value ?? '')) onSave(t || null); };
+  if (!edit) return <button className="rounded px-1 text-left hover:bg-surface-2" title="EP number for Sign in with ICKU · click to change" onClick={() => setEdit(true)}>{value ?? <span className="text-ink-3">Add</span>}</button>;
+  return <input className="input !w-24 !py-0.5 text-xs" autoFocus value={v} placeholder="EP1042" onChange={(e) => setV(e.target.value)} onBlur={save} onKeyDown={(e) => { if (e.key === 'Enter') save(); if (e.key === 'Escape') { setV(value ?? ''); setEdit(false); } }} />;
 }

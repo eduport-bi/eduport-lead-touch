@@ -510,8 +510,12 @@ async function runCalls(sql: Sql, f: Filters, periods: Periods, q: Record<string
     };
 }
 
-// a cold view (after a sync or an upload) can pass the 20-odd second default limit when several run at once: its own, longer one
-calls.get('/calls', (c) => handle(c, ({ sql, f, periods, q }) => runCalls(sql, f, periods, q, null)));
+// (2026-12-28, tested on the live data in rolled-back transactions) 16 MB of work_mem for the Calls statements, inside their own
+// transaction (SET LOCAL: this connection only, gone at COMMIT). The default 5 MB made every Calls view sort and group on disk: the
+// default Call-basis view wrote 814 MB of temp files (508 MB at 16 MB), the Lead-basis views about 220 MB (about 105 MB). Same answers
+// at every setting. Not more: the Call-basis view holds up to ~310 MB at 16 MB and the Small instance has 2 GB.
+const CALLS_WORK_MEM = '16MB';
+calls.get('/calls', (c) => handle(c, ({ sql, f, periods, q }) => sql.begin(async (tx) => { await tx.unsafe(`SET LOCAL work_mem = '${CALLS_WORK_MEM}'`); return runCalls(tx as unknown as Sql, f, periods, q, null); })));
 
 // the leads behind any number of the page (GET /api/calls/leads: page, limit, sort, dir, q = search; cm, cdim, cval = which number)
 const CALL_LEAD_COLS = ['lead_name', 'first_name', 'last_name', 'mobile', 'lead_stage', 'class_group', 'lead_source', 'owner_name', 'touch_point',
@@ -522,7 +526,7 @@ calls.get('/calls/leads', (c) =>
   handle(c, async ({ sql, f, periods, q, role }) => {
     const page = intParam(q, 'page', 1, 1, 100000); const limit = intParam(q, 'limit', 50, 10, 500);
     // a cold 30-day list runs the page's whole chain (about 20 s on the Micro database): its own, longer time limit
-    const rows = (await sql.begin(async (tx) => { await tx`SET LOCAL statement_timeout = '120s'`; return runCalls(tx as unknown as Sql, f, periods, q, { limit, offset: (page - 1) * limit }); })) as Record<string, unknown>[];
+    const rows = (await sql.begin(async (tx) => { await tx`SET LOCAL statement_timeout = '120s'`; await tx.unsafe(`SET LOCAL work_mem = '${CALLS_WORK_MEM}'`); return runCalls(tx as unknown as Sql, f, periods, q, { limit, offset: (page - 1) * limit }); })) as Record<string, unknown>[];
     const total = Number(rows[0]?.total_rows ?? 0);
     return { page, limit, total, rows: rows.map((r) => { const { total_rows: _t, ...rest } = maskLead(r, role); return rest; }), masked: role === 'viewer', columns: CALL_LEAD_COLS };
   }));
@@ -530,7 +534,7 @@ calls.get('/calls/leads.csv', (c) => {
   const q = c.req.query(); const f = parseFilters(q); const periods = resolvePeriods(f); const role = c.get('user').role;
   const cap = Number.parseInt(c.env.EXPORT_ROW_CAP ?? '50000', 10) || 50000;
   return csvStream(c, { cols: CALL_LEAD_COLS, cap, pageSize: cap, filename: `call_leads_${periods.current.from}_${periods.current.to}.csv`, mask: (r) => maskLead(r, role),
-    fetchPage: async (sql, limit, offset) => (await sql.begin(async (tx) => { await tx`SET LOCAL statement_timeout = '300s'`; return runCalls(tx as unknown as Sql, f, periods, q, { limit, offset }); })) as Record<string, unknown>[] });
+    fetchPage: async (sql, limit, offset) => (await sql.begin(async (tx) => { await tx`SET LOCAL statement_timeout = '300s'`; await tx.unsafe(`SET LOCAL work_mem = '${CALLS_WORK_MEM}'`); return runCalls(tx as unknown as Sql, f, periods, q, { limit, offset }); })) as Record<string, unknown>[] });
 });
 
 /** GET /api/calls/bdms - the BDM picker of the activity check (user, 2026-12-07): every Callyzer "reports to" with Sales staff under

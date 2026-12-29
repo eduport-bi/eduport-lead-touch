@@ -32,6 +32,12 @@ export interface Env {
   MAIL_FROM_NAME?: string;
   RESEND_API_KEY?: string;
   MAIL_FROM?: string;
+  /** Sign in with ICKU (icku.ts): both set = the login page also offers ICKU. ICKU_CLIENT_SECRET is a Worker secret, never in a file.
+   *  APP_URL = the address registered with ICKU (callback <APP_URL>/auth/callback); ICKU_ISSUER defaults to https://icku.eduport.in/oidc */
+  ICKU_CLIENT_ID?: string;
+  ICKU_CLIENT_SECRET?: string;
+  ICKU_ISSUER?: string;
+  APP_URL?: string;
 }
 
 /** admin = manages accounts + admin actions; analyst = full lead details (account role "user" = Manager);

@@ -37,7 +37,15 @@ interface OverviewResponse {
   touch_point: DimRow[]; lead_source: DimRow[]; last_touch: DimRow[]; class_raw: DimRow[]; reason: DimRow[]; lm_reason: DimRow[]; medium: DimRow[]; campaign: DimRow[]; staff: DimRow[];
   daily: { d: string; touches: number; leads: number; converted: number }[];
   definitions: Record<string, string>;
+  /** statements that failed or timed out (2026-12-29): their cards show an error and a retry, the rest of the answer is complete */
+  failed?: string[];
 }
+type YetBy = { stage: string; leads: number; revised: number; connected?: number; dialed?: number };
+interface YetResponse { yet_new: number; yet_new_by: YetBy[]; yet_days: number; definition: string }
+
+/** a card whose statement is in the answer's failed list: an error the card shows, with a retry */
+const failedErr = (failed: string[] | undefined, ...names: string[]): Error | null =>
+  failed?.some((n) => names.includes(n)) ? new Error('This card did not load in time. The other cards are complete. Retry to try it again.') : null;
 
 // tables show unique leads only (no touches); Conv % = Converted ÷ Total leads; Converted - First Purchase Ever = the Total converted rule (user, 2026-11-27)
 type Measure = 'leads' | 'converted';
@@ -91,7 +99,11 @@ export default function Overview() {
   const yetQ = useDebounce(yetDays, 500);
   // Two halves (2026-11-26): the first screen (tiles, Yet to connect, the funnels) loads at once; the cards further down load when the
   // page is scrolled near them (400 px ahead), so the first screen does not wait behind statements nobody is looking at yet.
-  const q = useApi<OverviewResponse>('/overview', { ...params, part: 'top', yet_days: yetQ });
+  const q = useApi<OverviewResponse>('/overview', { ...params, part: 'top' });
+  // (2026-12-29) Yet to connect is its own request, in parallel with the top half: the slowest card of the first screen no longer holds
+  // up the tiles and funnels, and a day-count change reloads only this card
+  const y = useApi<YetResponse>('/overview', { ...params, part: 'yet', yet_days: yetQ });
+  const yd = y.data?.data;
   const restRef = useRef<HTMLDivElement>(null);
   const [restNear, setRestNear] = useState(false);
   useEffect(() => {
@@ -110,6 +122,9 @@ export default function Overview() {
   const rd = r.data?.data;
   const k = d?.kpis;
   const rk = rd?.kpis;
+  // a tile whose statement failed (2026-12-29) shows a dash and a retry instead of a zero that looks real
+  const tileFailed = (...names: string[]) => failedErr(d?.failed, ...names) != null;
+  const failTile: Partial<Parameters<typeof Kpi>[0]> = { value: '–', sub: 'Did not load in time · click to retry', onClick: () => { void q.refetch(); }, split: undefined };
   const def = { ...(rd?.definitions ?? {}), ...(d?.definitions ?? {}) };
   // lower-half cards: a placeholder until their half has an answer (also while it waits to be scrolled to)
   const restLoading = r.isPending;
@@ -137,7 +152,6 @@ export default function Overview() {
   // on/after the creation day (after) or before the window start (before); listed from the lead table like New leads
   // Yet to connect (2026-11-27; Callyzer calls only since 2026-12-07): every lead of Total leads by call state since it came into the window.
   // The card's bars are the call states (user, 2026-12-07); each bar is split by current stage: New, Revised (any other stage), Converted.
-  type YetBy = { stage: string; leads: number; revised: number; connected?: number; dialed?: number };
   const YET_STAGES = [
     { key: 'new', label: 'New', stage: 'New', keep: (st: string) => st === 'New' },
     { key: 'revised', label: 'Revised', stage: '(revised)', keep: (st: string) => st !== 'New' && st !== 'Converted' },
@@ -178,8 +192,8 @@ export default function Overview() {
     dim: touched ? 'touched' : undefined, value: touched, summary: !touched,
   });
 
-  const dimCard = (title: string, rows: DimRow[] | undefined, dim: ListDim, measures: [Measure, Measure?], tone: string, opts: DimCardOpts = {}) => (
-    <DimCard key={title} title={title} rows={rows} dim={dim} measures={measures} tone={tone} opts={opts} loading={restLoading} error={r.error} onRetry={r.refetch}
+  const dimCard = (title: string, rows: DimRow[] | undefined, dim: ListDim, measures: [Measure, Measure?], tone: string, opts: DimCardOpts = {}, stmt: string = dim) => (
+    <DimCard key={title} title={title} rows={rows} dim={dim} measures={measures} tone={tone} opts={opts} loading={restLoading} error={r.error ?? failedErr(rd?.failed, stmt)} onRetry={r.refetch}
       def={def} selected={f.lists[dim] ?? []} toggleValue={toggleValue} setList={setList} />
   );
 
@@ -202,51 +216,51 @@ export default function Overview() {
             def={`${def.leads_basis ?? ''} ${def.leads ?? ''}`} onClick={() => openNew(undefined, 'Total leads', f.basis !== 'created')} />
           <Kpi tone="tone-teal" icon={<Icon.Touch />} title="Total lead touches" value={fmtInt(k.touches)} sub={`${fmt2(k.touches_per_lead)} touches per lead = ${fmtInt(k.touches)} touches ÷ ${fmtInt(k.leads_touched)} touched leads`} def={def.touches} onClick={() => open('touches', 'Total lead touches')} />
           <Kpi tone="tone-orange" icon={<Icon.Check />} title="Total converted" value={fmtInt(k.converted_first)} sub={f.pay ? `${fmtPct(k.conv_rate_first)} of leads · paid ${f.pfrom} → ${f.pto}` : `${fmtPct(k.conv_rate_first)} of leads · paid after a touch`} def={`${def.converted_first} ${def.conv_ay}`} onClick={() => open('converted_first', 'Total converted', undefined, undefined, 'touched leads of the selection with a first valid payment on/after a touch · the never-touched converted leads are under the "no touch" split')}
-            split={[...aySplit(k.conv_ay.after, 'converted_first', 'Total converted'), { label: 'no touch', value: fmtInt(k.converted_untouched), title: 'leads of the selection never touched, first valid payment on/after the day they were created · click for the leads', onClick: () => openUntouched('after') }]} />
+            split={[...(tileFailed('conv_ay') ? [] : aySplit(k.conv_ay.after, 'converted_first', 'Total converted')), { label: 'no touch', value: fmtInt(k.converted_untouched), title: 'leads of the selection never touched, first valid payment on/after the day they were created · click for the leads', onClick: () => openUntouched('after') }]} />
           <Kpi tone="tone-slate" icon={<Icon.Check />} title="Converted before last touch" value={fmtInt(k.converted_before)}
             sub={k.class_on === 'bought' ? `${fmtPct(k.conv_rate_before)} of leads · paid for the class before their last touch` : `${fmtPct(k.conv_rate_before)} of leads · paid before their last touch`}
             def={`${def.converted_before} ${k.class_on === 'bought' ? def.class_on ?? '' : ''} ${def.conv_ay}`} onClick={() => open('converted_before', 'Converted before last touch', undefined, undefined, 'leads whose first valid payment came before their last touch in the selection')}
-            split={aySplit(k.conv_ay.before, 'converted_before', 'Converted before last touch')} />
-          <Kpi tone="tone-violet" icon={<Icon.Avg />} title="Avg touches before conversion" value={fmt2(k.avg_touches_alltime)} sub={`${fmtInt(k.avg_touches_alltime_touches)} touches before paying ÷ ${fmtInt(k.avg_touches_alltime_n)} converted leads · any date. Touches in the dates only: ${fmt2(k.avg_touches_window)}`} def={`${def.avg_touches_alltime} Touches in the dates only = ${(def.avg_touches_window ?? "").replace(/^Leads in Total converted: /, "")} ${def.avg_per_lead}`} onClick={() => open('avg_alltime', 'Avg touches before conversion', undefined, undefined, 'leads in Total converted, with their touches on or before the payment (any date)')} />
+            split={tileFailed('conv_ay') ? undefined : aySplit(k.conv_ay.before, 'converted_before', 'Converted before last touch')} />
+          <Kpi tone="tone-violet" icon={<Icon.Avg />} title="Avg touches before conversion" value={fmt2(k.avg_touches_alltime)} sub={`${fmtInt(k.avg_touches_alltime_touches)} touches before paying ÷ ${fmtInt(k.avg_touches_alltime_n)} converted leads · any date. Touches in the dates only: ${fmt2(k.avg_touches_window)}`} def={`${def.avg_touches_alltime} Touches in the dates only = ${(def.avg_touches_window ?? "").replace(/^Leads in Total converted: /, "")} ${def.avg_per_lead}`} onClick={() => open('avg_alltime', 'Avg touches before conversion', undefined, undefined, 'leads in Total converted, with their touches on or before the payment (any date)')} {...(tileFailed('avg_alltime', 'avg_window') ? failTile : {})} />
           {/* the date-wise average is a note on the card above (user, 2026-12-07: one card, not two) */}
           <Kpi tone="tone-slate" icon={<Icon.Spark />} title="Stage Converted · not paid" value={fmtInt(k.stage_conv_unpaid)} sub={`of ${fmtInt(k.stage_conv_total)} leads in stage Converted`} def={def.stage_conv_unpaid} onClick={() => open('stage_conv_unpaid', 'Stage Converted · not paid')} />
           <Kpi tone="tone-teal" icon={<Icon.Check />} title="Paid · stage not Converted" value={fmtInt(k.paid_other_stage)} sub="counted in Total converted, but the Salesforce stage was never moved to Converted" def={def.paid_other_stage} onClick={() => open('paid_other_stage', 'Paid · stage not Converted')} />
           <Kpi tone="tone-violet" icon={<Icon.Touch />} title="Lost leads with new activity" value={fmtInt(k.stage_react)} sub={`of ${fmtInt(k.stage_react_total)} lost leads · touched again`} def={def.stage_react}
-            onClick={() => open('stage_react', 'Lost leads with new activity')} />
+            onClick={() => open('stage_react', 'Lost leads with new activity')} {...(tileFailed('stage_react', 'stages') ? failTile : {})} />
           <Kpi tone="tone-red" icon={<Icon.Spark />} title="Proposed fee" value={fmtINR(k.proposed_fee)} def={def.proposed_fee} onClick={() => openFee('Proposed fee')}
-            sub={`fee − discount of ${fmtInt(k.fee_enrollments)} enrollments paid ${k.fee_window.from} → ${k.fee_window.to}${k.fee_enrollments_unknown ? ` · ${fmtInt(k.fee_enrollments_unknown)} without a fee on record` : ''}`} />
+            sub={`fee − discount of ${fmtInt(k.fee_enrollments)} enrollments paid ${k.fee_window.from} → ${k.fee_window.to}${k.fee_enrollments_unknown ? ` · ${fmtInt(k.fee_enrollments_unknown)} without a fee on record` : ''}`} {...(tileFailed('fees') ? failTile : {})} />
           <Kpi tone="tone-amber" icon={<Icon.Check />} className="xl:col-span-2" title="Fee received" value={fmtINR(k.fee_received)} def={def.fee_received} onClick={() => openFee('Fee received')}
-            sub={`${fmtInt(k.fee_payments)} payments by ${fmtInt(k.fee_payers)} users · ${k.fee_window.from} → ${k.fee_window.to}${k.proposed_fee ? ` · ${fmtPct((k.fee_received / k.proposed_fee) * 100)} of the proposed fee` : ''}`} />
+            sub={`${fmtInt(k.fee_payments)} payments by ${fmtInt(k.fee_payers)} users · ${k.fee_window.from} → ${k.fee_window.to}${k.proposed_fee ? ` · ${fmtPct((k.fee_received / k.proposed_fee) * 100)} of the proposed fee` : ''}`} {...(tileFailed('fees') ? failTile : {})} />
         </>}
       </div>
 
       <div className="grid gap-4 xl:grid-cols-2">
         <ChartCard title="Yet to connect" tone="tone-violet" subtitle={`Total leads by Callyzer calls since ${f.basis === 'created' ? 'they were created' : 'they were created or last touched in the dates, whichever is later'}${yetDays ? `, ${yetDays} or more days ago` : ''}. Yet to connect = no connected call.${f.from < CALLYZER_START ? ` Callyzer calls start on 16 Oct 2026, so leads created before then show as not called.` : ""}`}
-          loading={q.isLoading} error={q.error} rows={k?.yet_new_by ?? []} height={240} help={def.yet_new}
+          loading={y.isLoading} error={y.error} onRetry={y.refetch} rows={yd?.yet_new_by ?? []} height={240} help={yd?.definition ?? def.yet_new}
           actions={<div className="flex items-center gap-1 text-[11px] text-ink-2">
             <span>Days</span>
             {[0, 3, 5, 7, 10].map((n) => <button key={n} title={n ? `came into the window ${n} or more days ago` : 'every lead, whatever the day'} className={`rounded border px-1.5 py-0.5 ${yetDays === n ? 'border-accent bg-accent/10 font-semibold text-accent' : 'border-line hover:bg-surface-2'}`} onClick={() => changeYet(n)}>{n || 'All'}</button>)}
             <input type="number" min={0} max={365} className="input !w-16 !py-0.5" title="any number of days" value={yetDays} onChange={(e) => changeYet(Number(e.target.value))} />
           </div>}>
-          {k && (
+          {yd && (
             <div className="flex h-full flex-col">
               <div className="flex flex-wrap items-baseline gap-x-4 gap-y-1">
-                <button className="text-3xl font-extrabold tracking-tight hover:text-accent" title="never connected · click for the leads" onClick={() => openYet()}>{fmtInt(yetNever(k.yet_new_by))}</button>
-                <span className="text-xs text-ink-3">never connected, of {fmtInt(k.yet_new_by.reduce((a, r) => a + r.leads, 0))} leads</span>
+                <button className="text-3xl font-extrabold tracking-tight hover:text-accent" title="never connected · click for the leads" onClick={() => openYet()}>{fmtInt(yetNever(yd.yet_new_by))}</button>
+                <span className="text-xs text-ink-3">never connected, of {fmtInt(yd.yet_new_by.reduce((a, r) => a + r.leads, 0))} leads</span>
                 {YET_CALLS.map((c) => (
                   <button key={c.key} className="rounded px-1 text-xs text-ink-3 hover:bg-tone hover:text-ink" title={`${c.label} · click for the leads`} onClick={() => openYet(undefined, c.key as 'none' | 'dialed')}>
-                    {c.label} <b className="text-ink">{fmtInt(yetSum(k.yet_new_by, c, () => true))}</b></button>
+                    {c.label} <b className="text-ink">{fmtInt(yetSum(yd.yet_new_by, c, () => true))}</b></button>
                 ))}
               </div>
               <div className="mt-2 min-h-0 flex-1">
                 {/* one bar per call state, split by current stage (user, 2026-12-07); click a bar for its leads */}
-                <HStackBars data={yetRowsFor(k.yet_new_by)} bars={YET_STAGES.map((st) => ({ key: st.key, label: st.label }))}
+                <HStackBars data={yetRowsFor(yd.yet_new_by)} bars={YET_STAGES.map((st) => ({ key: st.key, label: st.label }))}
                   onClick={(key) => { const c = YET_CALLS.find((x) => x.label === key); if (c) openYet(undefined, c.key as 'none' | 'dialed'); }} />
               </div>
             </div>
           )}
         </ChartCard>
-        <ChartCard title="Lead funnel · LM stage" tone="tone-brand" subtitle="Total leads by current Lead Stage · click a slice to filter" loading={q.isLoading} error={q.error} rows={d?.stages ?? []} height={240}
+        <ChartCard title="Lead funnel · LM stage" tone="tone-brand" subtitle="Total leads by current Lead Stage · click a slice to filter" loading={q.isLoading} error={q.error ?? failedErr(d?.failed, 'stages')} onRetry={q.refetch} rows={d?.stages ?? []} height={240}
           help="Current Lead Stage of every lead in Total leads.">
           <Donut data={(d?.stages ?? []).map((s) => ({ key: s.key, value: s.leads, secondary: s.converted, selected: (f.lists.lead_stage ?? []).includes(s.key) }))} valueLabel="Total leads" secondaryLabel="Converted" centerLabel="leads" onClick={(key) => toggleValue('lead_stage', key)} />
         </ChartCard>
@@ -256,7 +270,7 @@ export default function Overview() {
       {r.error && <Note>⚠ {r.error.message}</Note>}
       <div className="grid gap-4 xl:grid-cols-2">
         {/* IC status opens the card grid (2026-11-27): it moved down from the top row */}
-        <ChartCard title="Lead funnel · IC status" tone="tone-pink" subtitle="Total leads by Interested Course status · click a bar to filter (IC status)" loading={q.isLoading} error={q.error} rows={d?.ic_status ?? []} height={240}
+        <ChartCard title="Lead funnel · IC status" tone="tone-pink" subtitle="Total leads by Interested Course status · click a bar to filter (IC status)" loading={q.isLoading} error={q.error ?? failedErr(d?.failed, 'ic_status')} onRetry={q.refetch} rows={d?.ic_status ?? []} height={240}
           help="Interested Course status of the leads in Total leads. A lead with several courses appears under each.">
           <HBars colorful data={(d?.ic_status ?? []).map((s) => ({ key: s.key, value: s.leads, secondary: s.ics }))} valueLabel="Total leads" secondaryLabel="Interested courses" secondaryFormat={fmtInt} onClick={(key) => toggleValue('ic_status', key)} />
         </ChartCard>
@@ -264,7 +278,7 @@ export default function Overview() {
         {dimCard('Touch point analysis', rd?.touch_point, 'touch_point', ['leads', 'converted'], 'tone-teal', { colorful: true, height: 270,
           subtitle: k ? `${fmtInt(k.leads_touched)} unique leads · a lead with several touch points is counted in each row · click rows to filter the other cards` : undefined })}
         {dimCard('Lead source distribution', rd?.lead_source, 'lead_source', ['leads', 'converted'], 'tone-orange', { asTable: true, height: 270, subtitle: 'Total leads by the Lead Source on the lead record · each lead once · click rows to filter the other cards', help: def.lead_source })}
-        {dimCard('Last touch distribution', rd?.last_touch, 'touch_point', ['leads', 'converted'], 'tone-brand', { asTable: true, height: 270, subtitle: 'Total leads by the touch point of their LAST touch · an Eduport App touch within 5 days after an outgoing Sales call got through is skipped · click rows to filter by touch point', help: def.last_touch })}
+        {dimCard('Last touch distribution', rd?.last_touch, 'touch_point', ['leads', 'converted'], 'tone-brand', { asTable: true, height: 270, subtitle: 'Total leads by the touch point of their LAST touch · an Eduport App touch within 5 days after an outgoing Sales call got through is skipped · click rows to filter by touch point', help: def.last_touch }, 'last_touch')}
         {dimCard('Class (Lead Master)', rd?.class_raw, 'class_raw', ['leads', 'converted'], 'tone-violet', { limit: 14, height: 300, colorful: true, help: 'The Class on the lead record, not the course bought. Purchased classes are on the Converted page.' })}
         {dimCard('LM Reason', rd?.lm_reason, 'lm_reason', ['leads', 'converted'], 'tone-amber', { limit: 14, height: 300, help: def.lm_reason, subtitle: 'Total leads by the LM Reason field on the lead · click a row to filter every card' })}
         {dimCard('Interested course', rd?.ic_course, 'ic_course', ['leads', 'converted'], 'tone-pink', { asTable: true, height: 300, help: def.ic_course, subtitle: 'Total leads by the course on their Interested Course records (interest, not purchase) · a lead with several courses appears under each · click rows to filter every page (multi-select)' })}
@@ -272,7 +286,7 @@ export default function Overview() {
         {dimCard('Medium', rd?.medium, 'medium', ['leads', 'converted'], 'tone-green', { asTable: true, height: 260, subtitle: 'Total leads by the medium of their FIRST touch in the selection · each lead once', help: 'Each lead once, under the medium of its first touch. Touches = every touch with that medium.' })}
         {dimCard('Campaign name', rd?.campaign, 'campaign', ['leads', 'converted'], 'tone-brand', { asTable: true, height: 260, subtitle: 'Total leads by the campaign of their FIRST touch in the selection · each lead once', help: 'Each lead once, under the campaign of its first touch. Touches = every touch of that campaign.' })}
         {dimCard('Staff-wise', rd?.staff, 'staff', ['leads', 'converted'], 'tone-pink', { asTable: true, height: 300, subtitle: 'Total leads by the staff of their FIRST touch in the selection · each lead once', help: 'Each lead once, under the staff on its first touch. Touches = every touch by that staff.' })}
-        <ChartCard title="Turnaround time" tone="tone-green" help={def.tat} loading={restLoading} error={r.error} rows={tatData?.buckets ?? []} height={240}
+        <ChartCard title="Turnaround time" tone="tone-green" help={def.tat} loading={restLoading} error={r.error ?? failedErr(rd?.failed, 'tat')} onRetry={r.refetch} rows={tatData?.buckets ?? []} height={240}
           subtitle={tatData ? `${fmtInt(tatData.leads)} ${tatIsCall ? 'leads' : 'converted leads'} · median ${tatData.median_days == null ? '–' : fmt1(tatData.median_days)} d · average ${tatData.avg_days == null ? '–' : fmt1(tatData.avg_days)} d${tatIsCall ? ' (leads with an activity)' : ''} · click a band for the leads` : tatIsCall ? 'days from the first touch in the range to the first activity on or after it' : 'days to the first payment, converted leads only'}
           actions={<Segmented size="xs" value={tat} onChange={setTat} options={[
             { value: 'created', label: 'Lead created → paid', title: 'days from the lead\'s creation day to its first valid payment day' },
@@ -288,7 +302,7 @@ export default function Overview() {
 
       {/* Touches per day takes the whole row (2026-11-26) */}
       <div>
-        <ChartCard title="Touches per day" tone="tone-teal" subtitle="touches, distinct leads and converted leads by touch date · click a point to zoom the date range to that day" loading={restLoading} error={r.error} rows={rd?.daily ?? []} height={260}>
+        <ChartCard title="Touches per day" tone="tone-teal" subtitle="touches, distinct leads and converted leads by touch date · click a point to zoom the date range to that day" loading={restLoading} error={r.error ?? failedErr(rd?.failed, 'daily')} onRetry={r.refetch} rows={rd?.daily ?? []} height={260}>
           <DailyLines data={(rd?.daily ?? []).map((r) => ({ d: r.d.slice(5), touches: r.touches, leads: r.leads, converted: r.converted }))} xKey="d" lines={[{ key: 'touches', label: 'Touches' }, { key: 'leads', label: 'Leads' }, { key: 'converted', label: 'Converted' }]} onClick={(key) => { const row = (rd?.daily ?? []).find((r) => r.d.slice(5) === key); if (row) set({ preset: 'custom', from: row.d, to: row.d }); }} />
         </ChartCard>
       </div>
