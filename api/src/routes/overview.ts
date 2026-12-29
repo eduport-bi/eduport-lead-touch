@@ -185,8 +185,8 @@ const joinFrags = (sql: Sql, parts: Frag[], sep: Frag) => parts.reduce((a, x) =>
  * (GROUPING SETS) instead of one statement per card: ~0.4 s for seven cards instead of 7 x 0.13 s plus seven pooled connections.
  * A card whose own dim IS filtered keeps its separate byDim (its WHERE drops that filter).
  */
-/** The 5-day app rule, on every tab (2 Dec 2026): an Eduport App touch after an OUTGOING, CONNECTED Sales call to the lead in the 5 days
- *  before it gets no credit and does not make the lead "converted" under that touch's values (analytics.mv_app_touch_called, sql/068;
+/** The 5-day app rule, on every tab (2 Dec 2026): an Eduport App touch after a CONNECTED Sales call (incoming or outgoing; 29 Dec 2026, sql/085) with the lead in the 5 days
+ *  before it gets no credit and does not make the lead "converted" under that touch's values (analytics.mv_app_touch_called, sql/085;
  *  the touch before it gets the credit, or none). The 30-minute rule (an app touch under 30 min before the payment) was dropped on 3 Dec 2026. */
 export function appQuickTouch(sql: Sql): Frag {
   return sql`(t.touch_point = 'Eduport App' AND EXISTS (SELECT 1 FROM analytics.mv_app_touch_called a WHERE a.touch_id = t.touch_id))`;
@@ -631,12 +631,12 @@ overview.get('/overview', (c) =>
         avg_touches_window: 'Leads in Total converted: average touches on or before the payment, dated inside the range.',
         avg_per_lead: 'Each lead counted once.',
         lead_source: 'The Lead Source on the lead record. Each lead counted once, so the column adds up to Total leads.',
-        last_touch: 'Each lead under its last touch point. For a paying lead, the last touch before the payment. An Eduport App touch within 5 days after an outgoing Sales call got through is skipped. The touch before it counts, and with none the lead is no touch.',
+        last_touch: 'Each lead under its last touch point. For a paying lead, the last touch before the payment. An Eduport App touch within 5 days after a connected Sales call (in or out) is skipped. The touch before it counts, and with none the lead is no touch.',
         lm_reason: 'The LM Reason on the lead record, set by the salesperson.',
         reason: 'The reason on the lead\'s last call. No call = no call logged since May 2026.',
         stale_new: `Leads still in stage New, created over ${staleDays} days ago, with no touch in the last ${staleDays} days.`,
         stale_nc: `Same for stage Not Connected.`,
-        dim_converted: 'Converted = leads with a touch of that value that paid. A lead can appear in several rows. An Eduport App touch within 5 days after an outgoing Sales call got through does not count.',
+        dim_converted: 'Converted = leads with a touch of that value that paid. A lead can appear in several rows. An Eduport App touch within 5 days after a connected Sales call (in or out) does not count.',
     });
     if (part === 'rest') return {
       period: periods.current, payment_period: pp, basis: f.basis === 'created' ? 'created' : 'touch', part, failed: partial.failed,

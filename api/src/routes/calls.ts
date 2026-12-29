@@ -253,8 +253,8 @@ async function runCalls(sql: Sql, f: Filters, periods: Periods, q: Record<string
     const focusFt = focus.some(([d]) => touchy(d));
     const ftSrc = focusFt ? sql`p0` : sql`p`;
     // Credit touch, every basis (user, 2026-12-03; was the last touch in the selection): the lead's last touch at or before its last counted
-    // Sales call (p.credit_at), any date, so a touch before the page's dates counts too. An Eduport App touch gets no credit when an
-    // outgoing Sales call got through to the lead in the 5 days BEFORE the install (sql/068); the touch before it gets the credit. No touch
+    // Sales call (p.credit_at), any date, so a touch before the page's dates counts too. An Eduport App touch gets no credit when a
+    // Sales call (in or out) connected with the lead in the 5 days BEFORE the install (sql/085, was outgoing only in sql/068); the touch before it gets the credit. No touch
     // left = '(no touch)'. The 30-minute-before-payment rule was dropped on this page (user, 2026-12-03); Overview keeps it.
     const ftCtes = sql`
       ftc AS MATERIALIZED (

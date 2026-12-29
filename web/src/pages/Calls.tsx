@@ -517,7 +517,7 @@ export default function Calls() {
           </div>
           <ul className="shrink-0 space-y-1 rounded-xl border border-line bg-surface-2 px-3 py-2 text-[11px] leading-snug text-ink-3 lg:w-56">
             <li><b className="text-ink-2">Touch point</b> = last touch before the lead's last Sales call. Any date, even before the page's dates.</li>
-            <li><b className="text-ink-2">App touch</b>: no credit if an outgoing Sales call connected in the 5 days before the install.</li>
+            <li><b className="text-ink-2">App touch</b>: no credit if a Sales call (in or out) connected in the 5 days before the install.</li>
             <li>A lead is counted only once.</li>
             <li><b className="text-ink-2">Avg connected calls</b> = payment day and the 10 days before it.</li>
           </ul>
@@ -753,7 +753,7 @@ export default function Calls() {
           <li>{d?.definitions.converted}</li>
           <li>{d?.definitions.effort}</li>
           <li>Touch = a Lead Touch record in Salesforce: one time the lead came in through a channel (a form, an app install, an ad, a webinar). A lead's touch point is its latest touch at or before its last Sales call, on any date. No Sales call, or no touch by then = (no touch).</li>
-          <li>Eduport App touch: no credit if an outgoing Sales call connected in the 5 days before the install. The touch before it gets the credit.</li>
+          <li>Eduport App touch: no credit if a Sales call (in or out) connected in the 5 days before the install. The touch before it gets the credit.</li>
           <li>{d?.definitions.sales_only}</li>
         </ul>
       </Note>
