@@ -59,9 +59,21 @@ const ICKU_MSG: Record<string, string> = {
   icku_off: 'Sign-in with ICKU is not switched on yet. Use your password.',
 };
 
+// the ?signin=<code> the page was opened with (an ICKU sign-in that came back refused), read once at load
+const SIGNIN_CODE = typeof window === 'undefined' ? null : new URLSearchParams(window.location.search).get('signin');
+
 function Login({ onDone, icku }: { onDone: (u: Account) => void; icku: boolean }) {
-  // read once, then drop it from the address bar so a reload does not show it again
-  const [ickuErr] = useState(() => { const v = new URLSearchParams(window.location.search).get('signin'); if (v) { const u = new URL(window.location.href); u.searchParams.delete('signin'); window.history.replaceState(null, '', u.pathname + u.search + u.hash); } return v ? ICKU_MSG[v] ?? ICKU_MSG.icku_failed! : null; });
+  // read when the page loads (SIGNIN_CODE), then drop it from the address bar so a reload does not show it again. Reading and removing it
+  // inside a state initializer lost the message: React may run an initializer twice, and the second run found the address already cleaned.
+  const ickuErr = SIGNIN_CODE ? ICKU_MSG[SIGNIN_CODE] ?? ICKU_MSG.icku_failed! : null;
+  useEffect(() => {
+    const u = new URL(window.location.href);
+    if (u.searchParams.has('signin')) { u.searchParams.delete('signin'); window.history.replaceState(null, '', u.pathname + u.search + u.hash); }
+  }, []);
+  // (2026-12-29, user: ICKU only) with ICKU set up, the page shows the ICKU button alone. The password form is still there for accounts
+  // with no ICKU identity (the shared BI login): open the address with ?password at the end. Password sign-in itself is unchanged.
+  const [pwOnly] = useState(() => new URLSearchParams(window.location.search).has('password'));
+  const showPw = !icku || pwOnly;
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [busy, setBusy] = useState(false);
@@ -73,20 +85,20 @@ function Login({ onDone, icku }: { onDone: (u: Account) => void; icku: boolean }
   };
   return (
     <Center>
-      <div className="mb-4"><div className="text-sm font-semibold">Sign In</div><div className="text-xs text-ink-3">{icku ? 'Use your ICKU account, or the e-mail and password your admin gave you' : 'Use the e-mail and password your admin gave you'}</div></div>
+      <div className="mb-4"><div className="text-sm font-semibold">Sign In</div><div className="text-xs text-ink-3">{showPw ? 'Use the e-mail and password your admin gave you' : 'Use your ICKU account'}</div></div>
       {ickuErr && <div className="mb-3 rounded-lg border border-red-200 bg-red-50 px-2.5 py-1.5 text-xs text-red-700 dark:border-red-900 dark:bg-red-950 dark:text-red-300">{ickuErr}</div>}
-      {icku && <>
+      {icku && !showPw && <>
         {/* a full-page visit, not a fetch: ICKU's sign-in page opens, then /auth/callback brings the person back signed in */}
         <a className="btn btn-primary w-full justify-center py-1.5" href="/auth/icku">Sign in with ICKU</a>
-        <div className="my-3 flex items-center gap-2 text-[11px] text-ink-3"><span className="h-px flex-1 bg-line" />or with a password<span className="h-px flex-1 bg-line" /></div>
+        <p className="mt-4 text-[11px] text-ink-3">Can't get in? Ask an admin to add your EP number on the Access page.</p>
       </>}
-      <form className="space-y-3" onSubmit={submit}>
+      {showPw && <><form className="space-y-3" onSubmit={submit}>
         <label className="block text-[11px] font-medium text-ink-3">E-mail<input className="input mt-1 w-full" type="email" required autoFocus value={email} onChange={(e) => setEmail(e.target.value)} autoComplete="username" placeholder="you@eduport.ai" /></label>
         <label className="block text-[11px] font-medium text-ink-3">Password<input className="input mt-1 w-full" type="password" required value={password} onChange={(e) => setPassword(e.target.value)} autoComplete="current-password" /></label>
         {err && <div className="rounded-lg border border-red-200 bg-red-50 px-2.5 py-1.5 text-xs text-red-700 dark:border-red-900 dark:bg-red-950 dark:text-red-300">{err}</div>}
-        <button className={`btn w-full justify-center py-1.5 ${icku ? '' : 'btn-primary'}`} disabled={busy}>{busy ? 'Signing in…' : 'Sign in'}</button>
+        <button className="btn btn-primary w-full justify-center py-1.5" disabled={busy}>{busy ? 'Signing in…' : 'Sign in'}</button>
       </form>
-      <p className="mt-4 text-[11px] text-ink-3">Forgot the password? Ask an admin to set a new one on the Access page.</p>
+      <p className="mt-4 text-[11px] text-ink-3">Forgot the password? Ask an admin to set a new one on the Access page.</p></>}
     </Center>
   );
 }
