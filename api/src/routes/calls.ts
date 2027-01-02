@@ -29,7 +29,8 @@ export const calls = new Hono<AppEnv>();
 
 // touch point / medium / campaign = the lead's CREDIT touch (ft below); a lead whose only app touch lost the credit to a Sales call = its fallback
 const TP = 'COALESCE(ft.touch_point, ft.fallback)', MD = 'COALESCE(ft.medium, ft.fallback)', CP = 'COALESCE(ft.campaign, ft.fallback)';
-const DIMS: Record<string, string> = { touch_point: TP, medium: MD, campaign: CP, lead_source: 'p.lead_source' };
+// class (user, 2027-01-02): the Class on the lead, as on the Calls by class card; a lead with no class = (no class)
+const DIMS: Record<string, string> = { touch_point: TP, medium: MD, campaign: CP, lead_source: 'p.lead_source', class: "COALESCE(p.class_group, '(no class)')" };
 const CMP: Record<string, string> = {
   touch_point: TP, medium: MD, campaign: CP, lead_source: 'p.lead_source', class: 'p.class_group', owner: 'p.owner_name',
   month: "to_char(p.came_in AT TIME ZONE 'Asia/Kolkata', 'YYYY-MM')", week: "to_char(date_trunc('week', p.came_in AT TIME ZONE 'Asia/Kolkata'), 'YYYY-MM-DD')",

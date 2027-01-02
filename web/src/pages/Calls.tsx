@@ -104,7 +104,7 @@ const UNANS_COLS: Col<CallsResponse['unanswered'][number]>[] = [
   { key: 'not_answered', header: 'Leads not answered, never connected', bar: true, tip: 'Leads with an outgoing call not picked up, and not one connected call in these dates. Each lead once.' },
   { key: 'missed', header: 'Leads missed, never called back', tip: 'Leads who called, nobody picked up, and no Sales call back after it. Each lead once.' },
 ];
-const SPLIT_DIMS = ['touch_point', 'medium', 'campaign', 'lead_source'] as const;
+const SPLIT_DIMS = ['touch_point', 'medium', 'campaign', 'lead_source', 'class'] as const;
 type SplitDim = (typeof SPLIT_DIMS)[number];
 const DIM_LABEL: Record<string, string> = {
   touch_point: 'Touch point', medium: 'Medium', campaign: 'Campaign', lead_source: 'Lead source', class: 'Class', owner: 'Lead owner',
@@ -497,7 +497,7 @@ export default function Calls() {
       <div ref={restRef} />
       <ChartCard title="Calls and conversion" tone="tone-pink" isTable fitContent rows={srcRows} columns={colsFor(SRC_KEYS)} height={260} fileName="Calls and conversion" {...commonRest}
         subtitle={split !== 'none' ? `Calling and sales by ${DIM_LABEL[srcBy]!.toLowerCase()}. Click + for each ${DIM_LABEL[split]!.toLowerCase()}, a row to filter.` : 'Calling and sales for each value. Click a row to filter.'}
-        help="Touch point, medium and campaign = the lead's last touch before its last Sales call, any date. Lead source = the source on the lead. Each lead sits in one row."
+        help="Touch point, medium and campaign = the lead's last touch before its last Sales call, any date. Lead source = the source on the lead. Class = the class on the lead. Each lead sits in one row."
         titleAddon={<span className="flex items-center gap-1.5 text-xs text-ink-3">
           <select className="input h-7 py-0 text-xs" value={srcBy} onChange={(e) => setSrcBy(e.target.value as SplitDim)}>
             {SPLIT_DIMS.map((x) => <option key={x} value={x}>{DIM_LABEL[x]}</option>)}
@@ -511,7 +511,7 @@ export default function Calls() {
         {/* the table, with the rules it rests on in a small legend beside it (user, 2026-12-03) */}
         <div className="flex h-full min-h-0 flex-col gap-3 lg:flex-row">
           <div className="min-h-0 min-w-0 flex-1">
-            <DataTable key={srcBy + split} rows={srcRows} columns={colsFor(SRC_KEYS, DIM_LABEL[srcBy], srcBy === 'lead_source' ? 'The source written on the lead.' : 'From the lead\'s last touch before its last Sales call.')} compact maxHeight="100%" initialSort={{ id: 'leads', desc: true }}
+            <DataTable key={srcBy + split} rows={srcRows} columns={colsFor(SRC_KEYS, DIM_LABEL[srcBy], srcBy === 'lead_source' ? 'The source written on the lead.' : srcBy === 'class' ? 'The class on the lead.' : 'From the lead\'s last touch before its last Sales call.')} compact maxHeight="100%" initialSort={{ id: 'leads', desc: true }}
               highlight={(r) => picked(srcBy, r.key)} onRowClick={(r) => pickBar(`${DIM_LABEL[srcBy] ?? srcBy}: ${r.key}`, `dim:${srcBy}`, r.key)}
               subRows={split !== 'none' ? (r) => r.children : undefined} onSubRowClick={split !== 'none' ? (pr, c) => { pickBar(`${DIM_LABEL[srcBy] ?? srcBy}: ${pr.key}`, `dim:${srcBy}`, pr.key); pickBar(`${DIM_LABEL[split] ?? split}: ${c.key}`, `dim:${split}`, c.key); } : undefined} />
           </div>
